@@ -32,7 +32,9 @@
 #include "velox/core/QueryCtx.h"
 #include "velox/expression/Expr.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
+#include "velox/functions/prestosql/types/IPAddressType.h"
 #include "velox/functions/prestosql/types/JsonType.h"
+#include "velox/functions/prestosql/types/TimeWithTimezoneType.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/Type.h"
 
@@ -525,6 +527,51 @@ TEST_F(CudfExpressionSelectionTest, gpuSfiIsRegisteredAtItsConfiguredPriority) {
   ASSERT_NE(it, registry.end()) << "GPU SFI evaluator was never registered";
   EXPECT_EQ(
       it->second.priority, CudfConfig::getInstance().gpuSfiExpressionPriority);
+}
+
+// Types that provide a custom comparison compare and hash through functions of
+// their own, which no evaluator here binds. Each evaluator would compare or
+// convert the physical value instead, so they all decline and the expression
+// stays on the CPU.
+TEST_F(
+    CudfExpressionSelectionTest,
+    customComparisonTypesAreClaimedByNoEvaluator) {
+  auto rowType = ROW(
+      {{"tz0", TIMESTAMP_WITH_TIME_ZONE()},
+       {"tz1", TIMESTAMP_WITH_TIME_ZONE()},
+       {"t0", TIME_WITH_TIME_ZONE()},
+       {"t1", TIME_WITH_TIME_ZONE()},
+       {"ip0", IPADDRESS()},
+       {"ip1", IPADDRESS()},
+       {"a0", ARRAY(TIMESTAMP_WITH_TIME_ZONE())}});
+  for (const auto& sql :
+       {"tz0 = tz1",
+        "tz0 < tz1",
+        "tz0 between tz1 and tz1",
+        "cast(tz0 as varchar)",
+        "cast(tz0 as timestamp)",
+        "t0 = t1",
+        "t0 < t1",
+        "ip0 = ip1",
+        "ip0 < ip1",
+        // The type check looks inside nested types. cardinality() reads no
+        // element, so declining it is conservative; it may run on the GPU once
+        // evaluators distinguish the nodes that read these values.
+        "cardinality(a0)"}) {
+    SCOPED_TRACE(sql);
+    auto expr =
+        optimizeTypedExpr(sql, rowType, queryCtx_.get(), execCtx_.get());
+    EXPECT_FALSE(ASTExpression::canEvaluate(expr));
+    EXPECT_FALSE(JitExpression::canEvaluate(expr));
+    EXPECT_FALSE(
+        FunctionExpression::canEvaluate(expr, queryCtx_->queryConfig()));
+    EXPECT_FALSE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
+  }
+
+  // canExprRunOnGpu accepts a bare column reference.
+  auto column =
+      optimizeTypedExpr("tz0", rowType, queryCtx_.get(), execCtx_.get());
+  EXPECT_TRUE(canExprRunOnGpu(column, queryCtx_.get(), pool_.get()));
 }
 
 TEST_F(CudfExpressionSelectionTest, astTopLevelWithFunctionPrecompute) {
