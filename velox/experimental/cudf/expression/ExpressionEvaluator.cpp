@@ -4011,6 +4011,13 @@ bool FunctionExpression::canEvaluate(
         expr->inputs()[0]->type()->kind() == TypeKind::ROW;
   }
 
+  // A cast or a registered function would compare or convert these values by
+  // their physical type. Declining every such node, including ones that only
+  // pass the value through, is deliberately conservative.
+  if (hasCustomComparisonOperand(expr)) {
+    return false;
+  }
+
   const auto opName = exprRegistryName(expr);
   if (expr->isCastKind()) {
     const auto& srcType =

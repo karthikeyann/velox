@@ -81,18 +81,6 @@ namespace facebook::velox::cudf_velox {
 
 namespace {
 
-bool containsCustomComparison(const TypePtr& type) {
-  if (type->providesCustomComparison()) {
-    return true;
-  }
-  for (size_t i = 0; i < type->size(); ++i) {
-    if (containsCustomComparison(type->childAt(i))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Returns 'expression', or the first expression within it, whose type or
 // nested type provides custom comparison, or nullptr if there is none.
 core::TypedExprPtr findCustomComparison(const core::TypedExprPtr& expression) {

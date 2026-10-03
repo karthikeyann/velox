@@ -35,8 +35,10 @@
 #include <arrow/io/interfaces.h>
 #include <arrow/table.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <ranges>
 #include <string_view>
 
 namespace facebook::velox::cudf_velox {
@@ -132,6 +134,14 @@ cudf::data_type veloxToCudfDataType(const TypePtr& type) {
 
 bool isTypeSupportedByCudf(const TypePtr& type) {
   return tryVeloxToCudfDataType(type).has_value();
+}
+
+bool containsCustomComparison(const TypePtr& type) {
+  return type->providesCustomComparison() ||
+      std::ranges::any_of(
+             std::views::iota(size_t{0}, type->size()), [&](size_t i) {
+               return containsCustomComparison(type->childAt(i));
+             });
 }
 
 namespace with_arrow {

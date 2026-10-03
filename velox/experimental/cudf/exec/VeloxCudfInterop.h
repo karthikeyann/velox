@@ -36,6 +36,11 @@ cudf::data_type veloxToCudfDataType(const TypePtr& type);
 /// Returns true if every leaf type in \p type can be represented in cuDF.
 bool isTypeSupportedByCudf(const TypePtr& type);
 
+/// Returns true if \p type or any type nested in it provides a custom
+/// comparison. Native equality, ordering and hashing of such values disagree
+/// with Velox, so no GPU operator or evaluator may compare or hash them.
+bool containsCustomComparison(const TypePtr& type);
+
 namespace with_arrow {
 
 std::unique_ptr<cudf::table> toCudfTable(
