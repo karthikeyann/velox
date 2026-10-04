@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/types/GpuTimestamp.cuh"
 
 #include "velox/type/SimpleFunctionTags.h"
+#include "velox/type/StringView.h"
 
 #include <gtest/gtest.h>
 
@@ -79,6 +80,15 @@ TEST(GpuTypesTest, gpuTimestampOrdering) {
       EXPECT_EQ(left >= right, i >= j);
     }
   }
+}
+
+// A VARCHAR argument arrives as Velox's own StringView, as on the CPU, and a
+// kernel produces none.
+TEST(GpuTypesTest, resolverVarchar) {
+  using R = GpuExec::resolver<Varchar>;
+  static_assert(std::is_same_v<R::in_type, StringView>);
+  static_assert(std::is_same_v<R::null_free_in_type, StringView>);
+  static_assert(std::is_same_v<R::out_type, void>);
 }
 
 } // namespace

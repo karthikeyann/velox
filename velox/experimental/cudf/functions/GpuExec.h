@@ -30,8 +30,12 @@ struct IntervalYearMonth;
 struct Time;
 struct TimeMicroUtc;
 struct Timestamp;
+struct StringView;
+struct Varchar;
 template <typename T>
 struct Variadic;
+template <typename T>
+struct Constant;
 } // namespace facebook::velox
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
@@ -111,6 +115,22 @@ struct resolver<Timestamp> {
   using out_type = GpuTimestamp;
   using null_free_in_type = GpuTimestamp;
 };
+
+/// Velox's own StringView, as on the CPU. Only a constant VARCHAR argument is
+/// supported, read by initialize() on the host; a kernel hands a body an empty
+/// view, since it cannot read a strings column. There is no out_type: a kernel
+/// cannot write one either.
+template <>
+struct resolver<Varchar> {
+  using in_type = StringView;
+  using out_type = void;
+  using null_free_in_type = StringView;
+};
+
+/// A constant argument resolves as its underlying type; the registration marks
+/// it constant in the signature so that only a literal binds to it.
+template <typename T>
+struct resolver<Constant<T>> : resolver<T> {};
 
 /// A variadic pack resolves to a view over its element type. Only in_type is
 /// meaningful: a pack is never a return type, and the view reports nullity per

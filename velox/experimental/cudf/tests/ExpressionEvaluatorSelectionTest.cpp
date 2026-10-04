@@ -82,14 +82,16 @@ class SessionConfigFunction : public CudfFunction {
 void initializeThrowsUserError(
     void* /*instance*/,
     const std::vector<TypePtr>& /*inputTypes*/,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::vector<gpu_sfi::GpuConstantArgument>& /*constants*/) {
   VELOX_USER_FAIL("Unknown time zone: Mars/Olympus");
 }
 
 void initializeThrowsRuntimeError(
     void* /*instance*/,
     const std::vector<TypePtr>& /*inputTypes*/,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::vector<gpu_sfi::GpuConstantArgument>& /*constants*/) {
   VELOX_FAIL("Instance state is inconsistent");
 }
 
@@ -465,6 +467,7 @@ TEST_F(CudfExpressionSelectionTest, gpuSfiInitializeFailures) {
       "bigint",
       {"bigint"},
       /*variadicTail=*/false,
+      /*constantArguments=*/{false},
       /*integerVariables=*/{},
       /*variableConstraints=*/{},
       /*argumentKinds=*/{TypeKind::BIGINT},
