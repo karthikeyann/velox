@@ -172,11 +172,16 @@ struct GpuFunctionInstanceSpec {
 /// overloads. GpuFunctionLookup.h reads the result. Not thread-safe: as with
 /// the cuDF function registry, every registration has to finish before a query
 /// resolves a function.
+///
+/// `dependsOnSessionTimeZone` marks a function whose result for a TIMESTAMP
+/// argument depends on the session time zone, which initialize() reads; the
+/// evaluator keeps such a call away from evaluators that read TIMESTAMP as UTC.
 bool registerGpuKernel(
     const std::vector<std::string>& aliases,
     GpuFunctionSignature signature,
     GpuLaunchFn launch,
     GpuFunctionInstanceSpec instanceSpec,
+    bool dependsOnSessionTimeZone,
     bool overwrite = true);
 
 /// Registers the PrestoSQL simple functions compiled for GPU, as part of
