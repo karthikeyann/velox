@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
+#include "velox/experimental/cudf/exec/CustomComparison.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/core/Expressions.h"
@@ -441,6 +442,34 @@ bool canAggregationBeEvaluatedByRegistry(
       isTypeSupportedByCudf(call.type());
 }
 
+namespace {
+// Returns true if any aggregate reduces an input whose type provides a custom
+// comparison. cuDF orders and hashes the physical representation, so min and
+// max would keep the encoding with the smallest or largest zone key where Velox
+// keeps the first one seen. count ignores the input values and stays eligible.
+// The raw input types are checked as well so that the final step of an
+// aggregate stays on the CPU with its partial step.
+bool aggregateInputsUseCustomComparison(
+    const std::vector<core::AggregationNode::Aggregate>& aggregates) {
+  for (const auto& aggregate : aggregates) {
+    if (isCountFunctionName(aggregate.call->name())) {
+      continue;
+    }
+    for (const auto& input : aggregate.call->inputs()) {
+      if (containsCustomComparison(input->type())) {
+        return true;
+      }
+    }
+    for (const auto& rawInputType : aggregate.rawInputTypes) {
+      if (containsCustomComparison(rawInputType)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+} // namespace
+
 bool canBeEvaluatedByCudf(
     const core::AggregationNode& aggregationNode,
     core::QueryCtx* queryCtx,
@@ -448,6 +477,14 @@ bool canBeEvaluatedByCudf(
   if (!aggregationNode.sources().empty() &&
       aggregationNode.sources()[0]->outputType()->size() == 0 &&
       !isSupportedZeroColumnAggregation(aggregationNode)) {
+    return false;
+  }
+
+  if (aggregateInputsUseCustomComparison(aggregationNode.aggregates())) {
+    return false;
+  }
+
+  if (keysUseCustomComparison(aggregationNode.groupingKeys())) {
     return false;
   }
 
