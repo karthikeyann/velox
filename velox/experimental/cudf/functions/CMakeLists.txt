@@ -91,11 +91,17 @@ set_target_properties(
 )
 
 # Host half of the shadow-compiled functions, compiled against real Velox: what
-# a check failing on the host reaches that needs VeloxException. The shadow side
-# calls it through the POD-only GpuCheckFailure.h.
-add_library(velox_cudf_gpu_sfi_host GpuCheckFailure.cpp)
+# a check failing on the host and the time zone conversions reach that needs
+# VeloxException, tz::TimeZone or QueryConfig. The device table of a zone is
+# built from the tz::TimeZone the CPU resolves, and the session zone is read
+# from QueryConfig. The shadow side calls it through the POD-only
+# GpuCheckFailure.h, GpuTimeZone.h and GpuTimeZoneDatabase.h.
+add_library(velox_cudf_gpu_sfi_host GpuCheckFailure.cpp GpuTimeZone.cpp GpuTimeZoneDatabase.cpp)
 
-target_link_libraries(velox_cudf_gpu_sfi_host PRIVATE velox_exception)
+target_link_libraries(
+  velox_cudf_gpu_sfi_host
+  PRIVATE cudf::cudf velox_core velox_exception velox_functions_lib velox_type_tz
+)
 
 # cudf is PUBLIC because GpuFunctionRegistry.h, which consumers include, names
 # cudf types in GpuLaunchFn.
