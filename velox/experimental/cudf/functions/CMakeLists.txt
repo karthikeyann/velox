@@ -60,3 +60,14 @@ function(velox_cudf_use_gpu_shadows target)
       $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=940>
   )
 endfunction()
+
+# Host half of the time zone conversions, compiled against real Velox: the
+# device table of a zone is built from the tz::TimeZone the CPU resolves, and
+# the session zone is read from QueryConfig. A shadow translation unit reaches
+# it only through the POD-only GpuTimeZone.h and GpuTimeZoneDatabase.h.
+add_library(velox_cudf_gpu_sfi_host GpuTimeZone.cpp GpuTimeZoneDatabase.cpp)
+
+target_link_libraries(
+  velox_cudf_gpu_sfi_host
+  PRIVATE cudf::cudf velox_core velox_exception velox_functions_lib velox_type_tz
+)
