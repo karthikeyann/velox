@@ -32,9 +32,10 @@
 # function into a __host__ one an error. nvcc otherwise only warns, for a
 # template and a plain function alike, and the kernel computes garbage.
 # --diag-error=940 makes a value-returning function that can run off its end an
-# error. The shadow failure macros fall through instead of throwing, so a body
-# that used to end by throwing, such as a switch whose default is VELOX_FAIL,
-# would otherwise return garbage with only a warning.
+# error. The shadow failure macros do not return, like the real ones, so a body
+# that ends in one, such as a switch whose default is VELOX_FAIL, is complete;
+# the flag keeps a failure macro that stops being [[noreturn]] from letting such
+# a body return garbage with only a warning.
 #
 # The Exceptions.h shadow redefines Velox's check macros, in nvcc's host pass
 # too, so Velox code compiled against the shadows differs from the same code in
