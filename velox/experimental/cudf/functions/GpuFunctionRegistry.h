@@ -51,7 +51,28 @@ struct GpuArgView {
   cudf::size_type offset;
   /// When true every row reads element 0.
   bool isConstant;
+  /// Ticks per second of a timestamp argument, which cuDF stores as one
+  /// integer in the column's unit; zero otherwise.
+  int64_t ticksPerSecond;
 };
+
+/// Ticks per second of a cuDF timestamp column, or zero for any other type.
+/// Both sides of the shadow boundary convert between cuDF's one integer per
+/// row and Velox's seconds and nanoseconds with it.
+inline int64_t ticksPerSecond(cudf::data_type type) {
+  switch (type.id()) {
+    case cudf::type_id::TIMESTAMP_SECONDS:
+      return 1;
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+      return 1'000;
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+      return 1'000'000;
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+      return 1'000'000'000;
+    default:
+      return 0;
+  }
+}
 
 /// An initialized function instance, as opaque bytes: only the
 /// shadow-compiled side can name its type. Holds what initialize() derived from
@@ -99,12 +120,8 @@ struct GpuConstantArgument {
 /// function struct; initialize() binds `*inputTypes[i]` only to a
 /// `const Type&`, which needs no complete type. `constants` holds one entry
 /// per argument of the call, and need only cover the arguments the function
-/// declares.
-///
-/// Returns the GpuErrorKind of the check initialize() failed, or kNone. A
-/// failed check ends initialize(), as it ends a kernel's body. An exception
-/// from a callee compiled outside the shadow propagates.
-using GpuInitializeFn = uint8_t (*)(
+/// declares. A check initialize() fails throws the Velox error, as on the CPU.
+using GpuInitializeFn = void (*)(
     void* instance,
     const std::vector<TypePtr>& inputTypes,
     const core::QueryConfig& config,

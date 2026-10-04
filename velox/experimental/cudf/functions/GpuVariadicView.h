@@ -19,10 +19,12 @@
 #include "velox/experimental/cudf/functions/GpuFunctionRegistry.h"
 
 #include "velox/common/base/Macros.h"
+#include "velox/type/Timestamp.h"
 
 #include <cudf/utilities/bit.hpp>
 
 #include <cstdint>
+#include <limits>
 
 /// Row access for a GpuArgView, and the view a variadic argument arrives as.
 namespace facebook::velox::cudf_velox::gpu_sfi {
@@ -49,6 +51,48 @@ VELOX_GPU_COMPATIBLE inline const T& argValue(
     const GpuArgView& argument,
     cudf::size_type row) {
   return static_cast<const T*>(argument.data)[argIndex(argument, row)];
+}
+
+/// A timestamp argument at this row, split from cuDF's one integer per row
+/// into the seconds and nanoseconds in [0, 1e9) Velox's Timestamp holds; one
+/// tick before the epoch is second -1.
+VELOX_GPU_COMPATIBLE inline Timestamp argTimestamp(
+    const GpuArgView& argument,
+    cudf::size_type row) {
+  const int64_t ticks = argValue<int64_t>(argument, row);
+  const int64_t ticksPerSecond = argument.ticksPerSecond;
+  int64_t seconds = ticks / ticksPerSecond;
+  int64_t remainder = ticks % ticksPerSecond;
+  if (remainder < 0) {
+    seconds -= 1;
+    remainder += ticksPerSecond;
+  }
+  return Timestamp(
+      seconds,
+      static_cast<uint64_t>(remainder * (1'000'000'000 / ticksPerSecond)));
+}
+
+/// A timestamp result as cuDF's one integer per row in the output column's
+/// unit: the reverse of argTimestamp(). Nanoseconds finer than the unit are
+/// dropped, as Timestamp::toMicros() drops them. False when the unit cannot
+/// hold the instant, as a nanosecond column cannot past the year 2262.
+VELOX_GPU_COMPATIBLE inline bool timestampTicks(
+    const Timestamp& timestamp,
+    int64_t ticksPerSecond,
+    int64_t& ticks) {
+  // Computed in 128 bits, as Timestamp::toMicros() does: before the epoch the
+  // whole seconds alone can overflow where the instant does not, as for the
+  // earliest millisecond a nanosecond column holds.
+  const __int128_t result =
+      static_cast<__int128_t>(timestamp.getSeconds()) * ticksPerSecond +
+      static_cast<int64_t>(timestamp.getNanos()) /
+          (1'000'000'000 / ticksPerSecond);
+  if (result < std::numeric_limits<int64_t>::min() ||
+      result > std::numeric_limits<int64_t>::max()) {
+    return false;
+  }
+  ticks = static_cast<int64_t>(result);
+  return true;
 }
 
 } // namespace detail
@@ -80,6 +124,12 @@ class GpuOptionalValue {
 /// column, so elements are read only through at().
 template <typename T>
 class GpuVariadicView {
+  // at() hands out a pointer into the column, and a timestamp has to be
+  // converted on the way out of it.
+  static_assert(
+      !std::is_same_v<T, Timestamp>,
+      "Variadic timestamp arguments are not supported yet");
+
  public:
   VELOX_GPU_COMPATIBLE GpuVariadicView(
       const GpuArgView* arguments,
