@@ -18,7 +18,6 @@
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
-#include "velox/experimental/cudf/exec/CustomComparison.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/core/Expressions.h"
@@ -484,7 +483,7 @@ bool canBeEvaluatedByCudf(
     return false;
   }
 
-  if (keysUseCustomComparison(aggregationNode.groupingKeys())) {
+  if (containsCustomComparison(aggregationNode.groupingKeys())) {
     return false;
   }
 
