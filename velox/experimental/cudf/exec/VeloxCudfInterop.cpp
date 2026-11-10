@@ -22,6 +22,7 @@
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatVector.h"
 #include "velox/vector/arrow/Bridge.h"
 
 #include <cudf/interop.hpp>
@@ -44,9 +45,6 @@
 namespace facebook::velox::cudf_velox {
 
 std::optional<cudf::data_type> tryVeloxToCudfDataType(const TypePtr& type) {
-  if (type->providesCustomComparison()) {
-    return std::nullopt;
-  }
   switch (type->kind()) {
     case TypeKind::BOOLEAN:
       return cudf::data_type{cudf::type_id::BOOL8};
@@ -262,6 +260,79 @@ void setArrowFormatBackToVarbinary(ArrowSchema* schema, const TypePtr& type) {
   }
 }
 
+template <TypeKind kind>
+VectorPtr withLogicalScalarType(const VectorPtr& vector, const TypePtr& type) {
+  using T = typename TypeTraits<kind>::NativeType;
+  auto* flat = vector->asFlatVector<T>();
+  VELOX_CHECK_NOT_NULL(
+      flat, "Arrow import must produce a flat vector: {}", vector->toString());
+  return std::make_shared<FlatVector<T>>(
+      vector->pool(),
+      type,
+      flat->nulls(),
+      flat->size(),
+      flat->values(),
+      std::vector<BufferPtr>(flat->stringBuffers()));
+}
+
+// Arrow has no format for a type that provides custom comparison, so it
+// imports as its physical type. A vector fixes at construction whether its
+// type provides custom comparison, and setType() does not update that, so
+// such leaves are rebuilt over the same buffers with the logical type. Each
+// container above them then declares the types its children now have.
+VectorPtr withCustomComparisonTypes(
+    const VectorPtr& vector,
+    const TypePtr& type) {
+  if (!containsCustomComparison(type)) {
+    return vector;
+  }
+  if (type->providesCustomComparison()) {
+    VELOX_CHECK(
+        vector->type()->kindEquals(type),
+        "Arrow import produced the wrong physical type: {} for {}",
+        vector->type(),
+        type);
+    return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
+        withLogicalScalarType, type->kind(), vector, type);
+  }
+  switch (type->kind()) {
+    case TypeKind::ROW: {
+      auto* row = vector->asChecked<RowVector>();
+      for (column_index_t i = 0; i < type->size(); ++i) {
+        row->childAt(i) =
+            withCustomComparisonTypes(row->childAt(i), type->childAt(i));
+      }
+      std::vector<TypePtr> childTypes;
+      childTypes.reserve(row->childrenSize());
+      for (const auto& child : row->children()) {
+        childTypes.push_back(child->type());
+      }
+      row->setType(
+          ROW(std::vector<std::string>(asRowType(row->type())->names()),
+              std::move(childTypes)));
+      break;
+    }
+    case TypeKind::ARRAY: {
+      auto* array = vector->asChecked<ArrayVector>();
+      array->setElements(
+          withCustomComparisonTypes(array->elements(), type->childAt(0)));
+      array->setType(ARRAY(array->elements()->type()));
+      break;
+    }
+    case TypeKind::MAP: {
+      auto* map = vector->asChecked<MapVector>();
+      map->setKeysAndValues(
+          withCustomComparisonTypes(map->mapKeys(), type->childAt(0)),
+          withCustomComparisonTypes(map->mapValues(), type->childAt(1)));
+      map->setType(MAP(map->mapKeys()->type(), map->mapValues()->type()));
+      break;
+    }
+    default:
+      break;
+  }
+  return vector;
+}
+
 RowVectorPtr toVeloxColumn(
     const cudf::table_view& table,
     memory::MemoryPool* pool,
@@ -305,6 +376,9 @@ RowVectorPtr toVeloxColumn(
   auto castedPtr =
       std::dynamic_pointer_cast<facebook::velox::RowVector>(veloxTable);
   VELOX_CHECK_NOT_NULL(castedPtr);
+  if (outputType) {
+    withCustomComparisonTypes(castedPtr, *outputType);
+  }
   return castedPtr;
 }
 
