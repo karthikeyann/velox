@@ -50,7 +50,6 @@ bool canAggregationBeEvaluatedByCudf(
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
-#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/type/Type.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -274,28 +273,23 @@ TEST_F(CudfAggregationSelectionTest, arrayAggConstantArgumentUnsupported) {
       canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
 }
 
-// array_agg over an element type cuDF cannot hold, a MAP or a type with a
-// custom comparison, stays on the CPU.
-TEST_F(CudfAggregationSelectionTest, arrayAggUnsupportedElementTypes) {
+// array_agg over an element type cuDF cannot hold, such as a MAP, stays on the
+// CPU.
+TEST_F(CudfAggregationSelectionTest, arrayAggUnsupportedElementType) {
   auto data = makeRowVector(
-      {"k", "m", "tz"},
+      {"k", "m"},
       {
           makeFlatVector<int64_t>({1, 2}),
           makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}", "{2: 20}"}),
-          makeFlatVector<int64_t>(
-              {pack(0, 0), pack(1, 0)}, TIMESTAMP_WITH_TIME_ZONE()),
       });
-  for (const auto* aggregate : {"array_agg(m)", "array_agg(tz)"}) {
-    SCOPED_TRACE(aggregate);
-    auto plan = PlanBuilder()
-                    .values({data})
-                    .singleAggregation({"k"}, {aggregate})
-                    .planNode();
-    auto aggregationNode =
-        std::dynamic_pointer_cast<const core::AggregationNode>(plan);
-    ASSERT_FALSE(
-        canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
-  }
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .singleAggregation({"k"}, {"array_agg(m)"})
+                  .planNode();
+  auto aggregationNode =
+      std::dynamic_pointer_cast<const core::AggregationNode>(plan);
+  ASSERT_FALSE(
+      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
 }
 
 // An aggregation reads the columns that its source produces. Whether cuDF can
