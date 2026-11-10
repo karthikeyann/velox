@@ -879,31 +879,55 @@ TEST_F(ToCudfSelectionTest, arrayAggOrderByFallsBack) {
   ASSERT_TRUE(wasDefaultHashAggregationUsed(cpuTask));
 }
 
-// array_agg over an element type cuDF cannot hold, a MAP or a type with a
-// custom comparison, runs on the CPU.
+// array_agg over an element type cuDF cannot hold, such as a MAP, runs on the
+// CPU.
 TEST_F(ToCudfSelectionTest, arrayAggUnsupportedElementTypeFallsBack) {
   auto keys = makeFlatVector<int64_t>({1, 2});
-  const std::vector<std::pair<std::string, VectorPtr>> columns{
-      {"m", makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}", "{2: 20}"})},
-      {"tz",
-       makeFlatVector<int64_t>(
-           {pack(0, 0), pack(1, 0)}, TIMESTAMP_WITH_TIME_ZONE())},
-  };
-  for (const auto& [name, column] : columns) {
-    SCOPED_TRACE(name);
-    auto plan = PlanBuilder()
-                    .values({makeRowVector({"k", name}, {keys, column})})
-                    .singleAggregation({"k"}, {"array_agg(" + name + ")"})
-                    .planNode();
-    // Each key has one row, so its array holds that row's value.
-    auto expected =
-        makeRowVector({"k", "a0"}, {keys, makeArrayVector({0, 1}, column)});
-    auto task = AssertQueryBuilder(plan)
+  auto column = makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}", "{2: 20}"});
+  auto plan = PlanBuilder()
+                  .values({makeRowVector({"k", "m"}, {keys, column})})
+                  .singleAggregation({"k"}, {"array_agg(m)"})
+                  .planNode();
+  // Each key has one row, so its array holds that row's value.
+  auto expected =
+      makeRowVector({"k", "a0"}, {keys, makeArrayVector({0, 1}, column)});
+  auto task = AssertQueryBuilder(plan)
+                  .config("cudf.enabled", true)
+                  .assertResults(expected);
+  ASSERT_FALSE(wasCudfAggregationUsed(task));
+  ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+}
+
+// array_agg collects TIMESTAMP WITH TIME ZONE values without comparing them, so
+// it runs on the GPU and keeps the zone of each value.
+TEST_F(ToCudfSelectionTest, arrayAggCustomComparisonElementTypeUsesCudf) {
+  const std::vector<int64_t> values{pack(0, 1'825), pack(1'000, 0)};
+  auto plan =
+      PlanBuilder()
+          .values({makeRowVector(
+              {"k", "tz"},
+              {makeFlatVector<int64_t>({1, 2}),
+               makeFlatVector<int64_t>(values, TIMESTAMP_WITH_TIME_ZONE())})})
+          .singleAggregation({"k"}, {"array_agg(tz)"})
+          .planNode();
+
+  std::shared_ptr<exec::Task> task;
+  auto result = AssertQueryBuilder(plan)
                     .config("cudf.enabled", true)
-                    .assertResults(expected);
-    ASSERT_FALSE(wasCudfAggregationUsed(task));
-    ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+                    .copyResults(pool(), task);
+  ASSERT_TRUE(wasCudfAggregationUsed(task));
+  ASSERT_FALSE(wasDefaultHashAggregationUsed(task));
+
+  // The type compares only the instants, so read the packed values directly.
+  const auto* elements = result->childAt(1)
+                             ->as<ArrayVector>()
+                             ->elements()
+                             ->as<SimpleVector<int64_t>>();
+  std::vector<int64_t> actual;
+  for (vector_size_t row = 0; row < elements->size(); ++row) {
+    actual.push_back(elements->valueAt(row));
   }
+  EXPECT_THAT(actual, testing::UnorderedElementsAreArray(values));
 }
 
 // Test mixed supported/unsupported should fall back
@@ -1104,6 +1128,33 @@ TEST_F(ToCudfSelectionTest, aggregationOverUnsupportedProjectionUsesCudf) {
         2);
     expectMixedPlacement(task);
   }
+}
+
+// A TIMESTAMP WITH TIME ZONE column that a FilterProject only carries keeps
+// the operator on the GPU; nothing compares its values.
+TEST_F(ToCudfSelectionTest, customComparisonColumnPassesThroughOnGpu) {
+  auto input = makeRowVector(
+      {"k", "tz"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<int64_t>(
+           {pack(0, 0), pack(1'000, 1'825), pack(2'000, 0)},
+           TIMESTAMP_WITH_TIME_ZONE())});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .filter("k > 1")
+                  .project({"k + 10 AS k10", "tz"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"k10", "tz"},
+      {makeFlatVector<int64_t>({12, 13}),
+       makeFlatVector<int64_t>(
+           {pack(1'000, 1'825), pack(2'000, 0)}, TIMESTAMP_WITH_TIME_ZONE())});
+
+  auto task = AssertQueryBuilder(plan)
+                  .config("cudf.enabled", true)
+                  .assertResults(expected);
+  EXPECT_TRUE(wasCudfFilterProjectUsed(task));
+  EXPECT_FALSE(wasDefaultFilterProjectUsed(task));
 }
 
 // Test supported aggregation input expressions should use CUDF
