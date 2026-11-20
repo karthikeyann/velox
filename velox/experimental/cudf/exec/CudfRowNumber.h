@@ -65,10 +65,6 @@ class CudfRowNumber : public CudfOperatorBase {
     return (noMoreInput_ && input_ == nullptr) || finishedEarly_;
   }
 
-  exec::BlockingReason isBlocked(ContinueFuture* /*future*/) override {
-    return exec::BlockingReason::kNotBlocked;
-  }
-
  protected:
   void doAddInput(RowVectorPtr input) override;
   RowVectorPtr doGetOutput() override;
