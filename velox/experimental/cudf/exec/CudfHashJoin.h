@@ -85,13 +85,9 @@ class CudfHashJoinProbe : public CudfOperatorBase {
       exec::DriverCtx* driverCtx,
       std::shared_ptr<const core::HashJoinNode> joinNode);
 
-  void doInitialize() override;
-
   bool needsInput() const override;
 
   bool skipProbeOnEmptyBuild() const;
-
-  exec::BlockingReason doIsBlocked(ContinueFuture* future) override;
 
   /// Returns true if the join type is supported by cudf hash join.
   /// Supported types:
@@ -115,6 +111,8 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   bool isFinished() override;
 
  protected:
+  void doInitialize() override;
+  exec::BlockingReason doIsBlocked(ContinueFuture* future) override;
   void doAddInput(RowVectorPtr input) override;
   RowVectorPtr doGetOutput() override;
   void doNoMoreInput() override;
