@@ -427,8 +427,8 @@ TEST_F(CudfExpressionSelectionTest, gpuSfiIsRegisteredAtItsConfiguredPriority) {
 }
 
 // Types that provide a custom comparison compare and hash through functions of
-// their own, which no evaluator here binds. Each evaluator would compare or
-// convert the physical value instead, so they all decline and the expression
+// their own. The evaluators that would compare or convert the physical value
+// decline, and with no GPU SFI function over these types yet, the expression
 // stays on the CPU.
 TEST_F(
     CudfExpressionSelectionTest,
@@ -462,6 +462,7 @@ TEST_F(
     EXPECT_FALSE(JitExpression::canEvaluate(expr));
     EXPECT_FALSE(
         FunctionExpression::canEvaluate(expr, queryCtx_->queryConfig()));
+    EXPECT_FALSE(GpuSfiExpression::canEvaluate(expr));
     EXPECT_FALSE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
   }
 
