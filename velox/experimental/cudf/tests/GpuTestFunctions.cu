@@ -23,10 +23,25 @@
 
 #include "velox/common/base/Macros.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/SimpleFunctionApi.h"
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
 namespace {
+
+// Returns the UTC millis of a TIMESTAMP WITH TIME ZONE. The argument arrives in
+// the custom-type view, as on the CPU, and the packed int64 the column holds
+// is behind its operator*.
+template <typename T>
+struct GpuMillisUtcFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  VELOX_GPU_COMPATIBLE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimeZone) {
+    result = unpackMillisUtc(*timestampWithTimeZone);
+  }
+};
 
 // Returns what initialize() saw for the second argument: its value when it was
 // a constant, -1 otherwise. The row's own arguments are ignored, so the result
@@ -84,6 +99,8 @@ struct GpuConstantVarcharLengthFunction {
 } // namespace
 
 void registerGpuTestFunctions() {
+  registerGpuFunction<GpuMillisUtcFunction, int64_t, TimestampWithTimezone>(
+      {"test_millis_utc"});
   registerGpuFunction<GpuInitializeConstantFunction, int64_t, int64_t, int64_t>(
       {"test_initialize_constant"});
   registerGpuFunction<

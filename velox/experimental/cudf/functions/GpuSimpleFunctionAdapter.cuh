@@ -201,6 +201,13 @@ class ConstantArgument {
     }
     if constexpr (isGpuVariadicView<TIn>::value) {
       // A pack has no single value.
+    } else if constexpr (isGpuCustomTypeView<TIn>::value) {
+      // The physical value, wrapped as the kernel wraps a column element.
+      typename TIn::physical_type value;
+      if (constant.size == sizeof(value)) {
+        std::memcpy(&value, constant.data, sizeof(value));
+        value_.emplace(value);
+      }
     } else if (constant.size == sizeof(TIn)) {
       TIn value;
       std::memcpy(&value, constant.data, sizeof(TIn));
@@ -476,6 +483,10 @@ __device__ inline decltype(auto) slotArg(
     // A string slot is a Constant<> that initialize() has already read, and
     // GpuArgView cannot describe a strings column, so nothing is read here.
     return StringView{};
+  } else if constexpr (isGpuCustomTypeView<TIn>::value) {
+    // Wrapped on the way out of the column, so the view need not share the
+    // element's layout.
+    return TIn{argValue<typename TIn::physical_type>(arguments[i], row)};
   } else {
     return argValue<TIn>(arguments[i], row);
   }
@@ -489,11 +500,14 @@ __device__ inline auto slotNullableArg(
     int32_t numArgs,
     std::size_t i,
     cudf::size_type row) {
-  // A null pointer stands for a null input here, and an empty string view has
-  // no storage in the column to point at.
+  // A null pointer stands for a null input here, and an empty string view or
+  // a wrapped custom-type value has no storage in the column to point at.
   static_assert(
       !std::is_same_v<TIn, StringView>,
       "String arguments to callNullable() are not supported yet");
+  static_assert(
+      !isGpuCustomTypeView<TIn>::value,
+      "Custom type arguments to callNullable() are not supported yet");
   if constexpr (isGpuVariadicView<TIn>::value) {
     return TIn{arguments + i, numArgs - static_cast<int32_t>(i), row};
   } else {

@@ -169,11 +169,12 @@ velox_add_cudf_test(
 )
 velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
 
-# Host-only checks of the GpuExec type resolver and GpuTimestamp.
+# Host-only checks of the GpuExec type resolver, GpuTimestamp and the
+# custom-type view.
 velox_add_cudf_test(
   NAME velox_cudf_gpu_types_test
   SOURCES GpuTypesTest.cpp
-  LIBS Folly::folly fmt::fmt
+  LIBS Folly::folly fmt::fmt velox_type velox_type_tz
 )
 
 # Compile-only test that nvcc, with gpu_shadows/ ahead of the Velox source
@@ -188,9 +189,10 @@ set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARAB
 velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
 target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
 
-# Test-only GPU simple functions over argument handling the production
-# registrations do not cover yet, compiled as velox_cudf_gpu_simple_functions
-# is: against the GPU shadows, without separable compilation.
+# Test-only GPU simple functions over types and argument handling the
+# production registrations do not cover yet, compiled as
+# velox_cudf_gpu_simple_functions is: against the GPU shadows, without separable
+# compilation.
 add_library(velox_cudf_gpu_test_functions GpuTestFunctions.cu)
 velox_add_test_headers(velox_cudf_gpu_test_functions GpuTestFunctions.h)
 set_target_properties(
