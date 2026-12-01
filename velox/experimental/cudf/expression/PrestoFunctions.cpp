@@ -31,6 +31,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/FunctionSignature.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneRegistration.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/SimpleVector.h"
 
@@ -540,6 +541,10 @@ void registerPrestoFunctions(const std::string& prefix) {
         return prestosql::ToUnixtimeFunction::canEvaluate(expr);
       });
 
+  // Registering a function parses its signature, and one naming TIMESTAMP
+  // WITH TIME ZONE needs the type known first. The device translation unit
+  // that registers them cannot depend on the host type library.
+  registerTimestampWithTimeZoneType();
   gpu_sfi::registerPrestoGpuFunctions(prefix);
 }
 
