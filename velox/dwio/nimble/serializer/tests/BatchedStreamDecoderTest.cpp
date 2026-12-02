@@ -26,16 +26,16 @@
 #include "folly/Conv.h"
 #include "folly/container/F14Map.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
+#include "velox/dwio/nimble/common/SchemaBuilder.h"
+#include "velox/dwio/nimble/common/SchemaReader.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/serializer/BatchedStreamDecoder.h"
 #include "velox/dwio/nimble/serializer/Options.h"
 #include "velox/dwio/nimble/serializer/Serializer.h"
 #include "velox/dwio/nimble/serializer/StreamDataParser.h"
 #include "velox/dwio/nimble/serializer/StreamDataWriter.h"
-#include "velox/dwio/nimble/velox/HybridFlatMap.h"
-#include "velox/dwio/nimble/velox/SchemaBuilder.h"
-#include "velox/dwio/nimble/velox/SchemaReader.h"
-#include "velox/dwio/nimble/velox/SchemaSerialization.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -250,6 +250,7 @@ TEST_F(BatchedStreamDecoderTest, rejectsSelectedReads) {
       *input.schema->asRow().childAt(0),
       /*isInMapStream=*/false,
       kNoBufferPool,
+      /*rebindEncodings=*/false,
       pool_.get()};
   const std::array<uint32_t, 1> rows{0};
   std::array<int32_t, 1> output{};
@@ -266,21 +267,23 @@ TEST_F(BatchedStreamDecoderTest, rejectsSelectedReads) {
 }
 
 TEST_F(BatchedStreamDecoderTest, hybridFlatMapGroupStreamsRoundTrip) {
-  SchemaBuilder schemaBuilder;
-  auto hybridMap =
-      schemaBuilder.createHybridFlatMapTypeBuilder(ScalarKind::String);
+  SchemaBuilder schemaBuilder{pool_.get()};
+  auto hybridMap = schemaBuilder.createHybridFlatMapTypeBuilder(
+      ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"A", "B"};
   hybridMap->addGroup(
-      0, {"A", "B"}, schemaBuilder.createScalarTypeBuilder(ScalarKind::String));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::String));
+  std::vector<std::string> defaultKeys;
   hybridMap->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      defaultKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::String));
-  hybridMap->appendDefaultGroupKey("new:X");
-  hybridMap->appendDefaultGroupKey("new:Y");
+  defaultKeys.push_back("new:X");
+  defaultKeys.push_back("new:Y");
 
   SchemaSerializer schemaSerializer;
   const auto schema = SchemaDeserializer::deserialize(
-      schemaSerializer.serialize(schemaBuilder));
+      schemaSerializer.serialize(schemaBuilder), pool_.get());
   const auto& group = schema->asHybridFlatMap().groupAt(0);
 
   const auto options = serializerOptions();
@@ -308,7 +311,11 @@ TEST_F(BatchedStreamDecoderTest, hybridFlatMapGroupStreamsRoundTrip) {
                                  size_t count) {
     ScalarType type{descriptor};
     BatchedStreamDecoder decoder{
-        type, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+        type,
+        /*isInMapStream=*/false,
+        kNoBufferPool,
+        /*rebindEncodings=*/false,
+        pool_.get()};
     decoder.addBatch(
         /*startRow=*/0,
         encoded,
@@ -350,7 +357,11 @@ TEST_F(BatchedStreamDecoderTest, hybridFlatMapGroupStreamsRoundTrip) {
                                size_t count) {
     ScalarType type{descriptor};
     BatchedStreamDecoder decoder{
-        type, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+        type,
+        /*isInMapStream=*/false,
+        kNoBufferPool,
+        /*rebindEncodings=*/false,
+        pool_.get()};
     decoder.addBatch(
         /*startRow=*/0,
         encoded,
@@ -428,22 +439,29 @@ TEST_F(BatchedStreamDecoderTest, hybridFlatMapGroupStreamsRoundTrip) {
           expectedDefaultKeyPresence.end()));
 }
 
+// The keys that groups holding none lend to a type builder.
+const std::vector<std::string> kNoGroupKeys;
+
 TEST_F(BatchedStreamDecoderTest, hybridFlatMapOmittedNullsAreAllNonNull) {
-  SchemaBuilder schemaBuilder;
-  auto hybridMap =
-      schemaBuilder.createHybridFlatMapTypeBuilder(ScalarKind::String);
+  SchemaBuilder schemaBuilder{pool_.get()};
+  auto hybridMap = schemaBuilder.createHybridFlatMapTypeBuilder(
+      ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"configured"};
   hybridMap->addGroup(
-      0,
-      {"configured"},
-      schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   hybridMap->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), pool_.get());
 
   BatchedStreamDecoder decoder{
-      *schema, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *schema,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   decoder.skip(2);
 
   std::vector<uint8_t> output(4, 0);
@@ -470,10 +488,97 @@ TEST_F(BatchedStreamDecoderTest, nextStitchesSegmentsFromMultipleBatches) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueOffset);
 
   EXPECT_EQ(readInts(decoder, 12), expectedInts(0, 12));
+}
+
+TEST_F(BatchedStreamDecoderTest, timestampStreamsStitchAcrossBatches) {
+  // A timestamp's 8-byte microseconds carry its nulls; its 2-byte
+  // sub-microsecond nanoseconds hold one value per non-null row. Each decoder
+  // places later segments by the width of its own stream.
+  namespace vx = facebook::velox;
+  auto rowType = vx::ROW({{"ts", vx::TIMESTAMP()}});
+  const auto timestampAt = [](int64_t row) {
+    return vx::Timestamp(
+        row - 6, static_cast<uint64_t>(row) * 1'001'001 % 1'000'000'000);
+  };
+  const auto isNullAt = [](int64_t row) { return row == 5; };
+  const auto makeBatch = [&](int64_t firstRow, vx::vector_size_t numRows) {
+    auto values = vx::BaseVector::create(vx::TIMESTAMP(), numRows, pool_.get());
+    for (vx::vector_size_t i = 0; i < numRows; ++i) {
+      if (isNullAt(firstRow + i)) {
+        values->setNull(i, true);
+      } else {
+        values->asFlatVector<vx::Timestamp>()->set(
+            i, timestampAt(firstRow + i));
+      }
+    }
+    return std::make_shared<vx::RowVector>(
+        pool_.get(),
+        rowType,
+        /*nulls=*/nullptr,
+        numRows,
+        std::vector<vx::VectorPtr>{values});
+  };
+  auto input = serializeBatches(
+      rowType,
+      {makeBatch(0, 4), makeBatch(4, 3), makeBatch(7, 5)},
+      serializerOptions());
+
+  const auto& tsType = *input.schema->asRow().childAt(0);
+  const auto& timestamp = tsType.asTimestampMicroNano();
+  BatchedStreamDecoder microsDecoder{
+      tsType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
+  addBatches(microsDecoder, input, timestamp.microsDescriptor().offset());
+  const ScalarType nanosType{timestamp.nanosDescriptor()};
+  BatchedStreamDecoder nanosDecoder{
+      nanosType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
+  addBatches(nanosDecoder, input, timestamp.nanosDescriptor().offset());
+
+  constexpr uint32_t kRows = 12;
+  std::vector<int64_t> micros(kRows);
+  std::vector<uint64_t> nulls(vx::bits::nwords(kRows), 0);
+  std::vector<vx::BufferPtr> stringBuffers;
+  const auto numNonNulls = microsDecoder.next(
+      kRows,
+      micros.data(),
+      [&]() -> void* { return nulls.data(); },
+      stringBuffers);
+  ASSERT_EQ(numNonNulls, kRows - 1);
+  std::vector<uint16_t> nanos(numNonNulls);
+  nanosDecoder.next(
+      numNonNulls, nanos.data(), /*getOutputNulls=*/nullptr, stringBuffers);
+
+  std::vector<int64_t> expectedMicros;
+  std::vector<uint16_t> expectedNanos;
+  std::vector<int64_t> actualMicros;
+  for (uint32_t row = 0; row < kRows; ++row) {
+    ASSERT_EQ(vx::bits::isBitSet(nulls.data(), row), !isNullAt(row));
+    if (isNullAt(row)) {
+      continue;
+    }
+    const auto expected = timestampAt(row);
+    expectedMicros.push_back(
+        expected.getSeconds() * 1'000'000 + expected.getNanos() / 1'000);
+    expectedNanos.push_back(static_cast<uint16_t>(expected.getNanos() % 1'000));
+    actualMicros.push_back(micros[row]);
+  }
+  EXPECT_EQ(actualMicros, expectedMicros);
+  EXPECT_EQ(nanos, expectedNanos);
 }
 
 TEST_F(BatchedStreamDecoderTest, remainingRowsTracksCurrentSegment) {
@@ -485,7 +590,11 @@ TEST_F(BatchedStreamDecoderTest, remainingRowsTracksCurrentSegment) {
 
   const auto* valueType = input.schema->asRow().childAt(0).get();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueType->asScalar().scalarDescriptor().offset());
 
   EXPECT_EQ(decoder.remainingRows(), 4);
@@ -509,7 +618,11 @@ TEST_F(BatchedStreamDecoderTest, nextResumesMidSegmentAcrossCalls) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueOffset);
 
   // Both reads straddle a batch boundary, so each one resumes a partially
@@ -530,7 +643,11 @@ TEST_F(BatchedStreamDecoderTest, skipAdvancesAcrossSegmentBoundary) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueOffset);
 
   // Consumes all of batch 1 and part of batch 2.
@@ -547,7 +664,11 @@ TEST_F(BatchedStreamDecoderTest, skipWithinSegmentThenRead) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueOffset);
 
   decoder.skip(3);
@@ -569,7 +690,11 @@ TEST_F(BatchedStreamDecoderTest, nextStitchesNullBitmapAcrossSegments) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueOffset);
 
   constexpr uint32_t kRows = 8;
@@ -607,6 +732,7 @@ TEST_F(BatchedStreamDecoderTest, denseReadReconstructsOmittedRowNullStream) {
       *input.schema,
       /*isInMapStream=*/false,
       kNoBufferPool,
+      /*rebindEncodings=*/false,
       pool_.get()};
 
   constexpr uint32_t kRows = 6;
@@ -630,6 +756,7 @@ TEST_F(BatchedStreamDecoderTest, skipOnOmittedRowNullStreamAdvancesCursor) {
       *input.schema,
       /*isInMapStream=*/false,
       kNoBufferPool,
+      /*rebindEncodings=*/false,
       pool_.get()};
 
   // With no segments queued there is nothing to advance; skip must not throw
@@ -657,7 +784,11 @@ TEST_F(BatchedStreamDecoderTest, clearRestoresDecoderForReuse) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
 
   addBatches(decoder, input, valueOffset);
   EXPECT_EQ(readInts(decoder, 8), expectedInts(0, 8));
@@ -669,6 +800,40 @@ TEST_F(BatchedStreamDecoderTest, clearRestoresDecoderForReuse) {
   EXPECT_EQ(readInts(decoder, 8), expectedInts(0, 8));
 }
 
+TEST_F(BatchedStreamDecoderTest, failedRebindLeavesDecoderReusable) {
+  auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
+  auto input = serializeBatches(
+      rowType,
+      {makeIntBatch(rowType, 0, 4), makeIntBatch(rowType, 4, 4)},
+      serializerOptions());
+
+  const auto* valueType = input.schema->asRow().childAt(0).get();
+  const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
+  BatchedStreamDecoder decoder{
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/true,
+      pool_.get()};
+
+  addBatches(decoder, input, valueOffset);
+  EXPECT_EQ(readInts(decoder, 8), expectedInts(0, 8));
+
+  // Rebinding the kept encodings to a truncated segment fails.
+  decoder.clear();
+  const auto& batch = input.batches[0];
+  decoder.addBatch(
+      /*startRow=*/0,
+      batch.stream(valueOffset).substr(0, 1),
+      /*legacyHeaderless=*/false,
+      batch.streamEncodingUsesVarintRowCount);
+  NIMBLE_ASSERT_THROW(readInts(decoder, 4), "Truncated encoding prefix.");
+
+  decoder.clear();
+  addBatches(decoder, input, valueOffset);
+  EXPECT_EQ(readInts(decoder, 8), expectedInts(0, 8));
+}
+
 TEST_F(BatchedStreamDecoderTest, nextWithZeroCountDecodesNothing) {
   auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
   auto input = serializeBatches(
@@ -677,7 +842,11 @@ TEST_F(BatchedStreamDecoderTest, nextWithZeroCountDecodesNothing) {
   const auto* valueType = input.schema->asRow().childAt(0).get();
   const auto valueOffset = valueType->asScalar().scalarDescriptor().offset();
   BatchedStreamDecoder decoder{
-      *valueType, /*isInMapStream=*/false, kNoBufferPool, pool_.get()};
+      *valueType,
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   addBatches(decoder, input, valueOffset);
 
   std::vector<facebook::velox::BufferPtr> stringBuffers;
@@ -697,6 +866,7 @@ TEST_F(BatchedStreamDecoderTest, addBatchRejectsEmptySegment) {
       *input.schema->asRow().childAt(0),
       /*isInMapStream=*/false,
       kNoBufferPool,
+      /*rebindEncodings=*/false,
       pool_.get()};
 
   NIMBLE_ASSERT_THROW(
@@ -762,7 +932,11 @@ TEST_F(BatchedStreamDecoderInMapTest, inMapReadFillsGapForAllPresentBatches) {
   ASSERT_FALSE(input.batches[1].hasStream(inMapOffset));
 
   BatchedStreamDecoder decoder{
-      flatMapType(input), /*isInMapStream=*/true, kNoBufferPool, pool_.get()};
+      flatMapType(input),
+      /*isInMapStream=*/true,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   decoder.addPresentInMapBatch(/*startRow=*/0, /*rowCount=*/4);
   decoder.addPresentInMapBatch(/*startRow=*/4, /*rowCount=*/3);
 
@@ -778,7 +952,11 @@ TEST_F(BatchedStreamDecoderInMapTest, inMapReadLeavesUnrecordedRowsAbsent) {
       flatMapOptions());
 
   BatchedStreamDecoder decoder{
-      flatMapType(input), /*isInMapStream=*/true, kNoBufferPool, pool_.get()};
+      flatMapType(input),
+      /*isInMapStream=*/true,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   // Only rows [1, 3) are recorded as present; everything else defaults
   // absent.
   decoder.addPresentInMapBatch(/*startRow=*/1, /*rowCount=*/2);
@@ -814,7 +992,11 @@ TEST_F(
   ASSERT_FALSE(input.batches[1].hasStream(inMapOffsetB));
 
   BatchedStreamDecoder decoder{
-      flatMapType(input), /*isInMapStream=*/true, kNoBufferPool, pool_.get()};
+      flatMapType(input),
+      /*isInMapStream=*/true,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   decoder.addBatch(
       /*startRow=*/0,
       input.batches[0].stream(inMapOffsetB),
@@ -838,7 +1020,11 @@ TEST_F(
       flatMapOptions());
 
   BatchedStreamDecoder decoder{
-      flatMapType(input), /*isInMapStream=*/true, kNoBufferPool, pool_.get()};
+      flatMapType(input),
+      /*isInMapStream=*/true,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   // The parameterless overload stores a sentinel end row because the read's
   // extent is not known until decode time.
   decoder.addPresentInMapBatch();
@@ -855,7 +1041,11 @@ TEST_F(BatchedStreamDecoderInMapTest, skipInMapAdvancesPresenceSegments) {
       flatMapOptions());
 
   BatchedStreamDecoder decoder{
-      flatMapType(input), /*isInMapStream=*/true, kNoBufferPool, pool_.get()};
+      flatMapType(input),
+      /*isInMapStream=*/true,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
   decoder.addPresentInMapBatch(/*startRow=*/0, /*rowCount=*/3);
   decoder.addPresentInMapBatch(/*startRow=*/5, /*rowCount=*/2);
 
@@ -879,6 +1069,7 @@ TEST_F(
       flatMapType(input),
       /*isInMapStream=*/false,
       kNoBufferPool,
+      /*rebindEncodings=*/false,
       pool_.get()};
 
   NIMBLE_ASSERT_THROW(

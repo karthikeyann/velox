@@ -45,6 +45,9 @@
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/ParallelProject.h"
 #include "velox/exec/PartitionedOutput.h"
+#ifdef VELOX_ENABLE_PYTHON_CALL
+#include "velox/exec/PythonCall.h"
+#endif
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/exec/RowNumber.h"
 #include "velox/exec/ScaleWriterLocalPartition.h"
@@ -60,11 +63,20 @@
 #include "velox/exec/TopNRowNumber.h"
 #include "velox/exec/Unnest.h"
 #include "velox/exec/Values.h"
+#ifdef VELOX_ENABLE_FAISS
+#include "velox/exec/VectorSearchJoinBuild.h"
+#include "velox/exec/VectorSearchJoinProbe.h"
+#endif
 #include "velox/exec/Window.h"
 
 namespace facebook::velox::exec {
 
 namespace {
+
+#ifndef VELOX_ENABLE_FAISS
+constexpr std::string_view kVectorSearchUnsupported{
+    "Vector search join requires Velox built with VELOX_ENABLE_FAISS"};
+#endif
 
 // If the upstream is partial limit, downstream is final limit and we want to
 // flush as soon as we can to reach the limit and do as little work as possible.
@@ -266,6 +278,17 @@ OperatorSupplier makeOperatorSupplier(const core::PlanNodePtr& planNode) {
     return [join](int32_t operatorId, DriverCtx* ctx) {
       return std::make_unique<SpatialJoinBuild>(operatorId, ctx, join);
     };
+  }
+
+  if (auto join = std::dynamic_pointer_cast<const core::VectorSearchJoinNode>(
+          planNode)) {
+#ifdef VELOX_ENABLE_FAISS
+    return [join](int32_t operatorId, DriverCtx* ctx) {
+      return BaseVectorSearchJoinBuild::create(operatorId, ctx, join);
+    };
+#else
+    VELOX_UNSUPPORTED(kVectorSearchUnsupported);
+#endif
   }
 
   if (auto join =
@@ -503,6 +526,11 @@ void LocalPlanner::markMixedJoinBridges(
                      planNode)) {
         markIfMixed(
             planNode, &DriverFactory::mixedExecutionModeNestedLoopJoinNodeIds);
+      } else if (std::dynamic_pointer_cast<const core::VectorSearchJoinNode>(
+                     planNode)) {
+        markIfMixed(
+            planNode,
+            &DriverFactory::mixedExecutionModeVectorSearchJoinNodeIds);
       } else if (std::dynamic_pointer_cast<const core::SpatialJoinNode>(
                      planNode)) {
         VELOX_FAIL("Spatial joins do not support grouped execution.");
@@ -643,15 +671,39 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
       operators.push_back(
           std::make_unique<SpatialJoinProbe>(id, ctx.get(), spatialJoinNode));
     } else if (
+        auto vectorSearchJoinNode =
+            std::dynamic_pointer_cast<const core::VectorSearchJoinNode>(
+                planNode)) {
+#ifdef VELOX_ENABLE_FAISS
+      operators.push_back(
+          BaseVectorSearchJoinProbe::create(
+              id, ctx.get(), vectorSearchJoinNode));
+#else
+      VELOX_UNSUPPORTED(kVectorSearchUnsupported);
+#endif
+    } else if (
         auto joinNode =
             std::dynamic_pointer_cast<const core::IndexLookupJoinNode>(
                 planNode)) {
       operators.push_back(
           std::make_unique<IndexLookupJoin>(id, ctx.get(), joinNode));
     } else if (
+        auto pythonCallNode =
+            std::dynamic_pointer_cast<const core::PythonCallNode>(planNode)) {
+#ifdef VELOX_ENABLE_PYTHON_CALL
+      operators.push_back(
+          std::make_unique<PythonCall>(id, ctx.get(), pythonCallNode));
+#else
+      VELOX_UNSUPPORTED(
+          "Python calls require Velox built with VELOX_ENABLE_PYTHON_CALL");
+#endif
+    } else if (
         auto aggregationNode =
             std::dynamic_pointer_cast<const core::AggregationNode>(planNode)) {
-      if (aggregationNode->isPreGrouped()) {
+      // Streaming aggregation does not emit the default rows of global
+      // grouping sets over empty input.
+      if (aggregationNode->isPreGrouped() &&
+          aggregationNode->globalGroupingSets().empty()) {
         operators.push_back(
             std::make_unique<StreamingAggregation>(
                 id, ctx.get(), aggregationNode));
@@ -887,6 +939,18 @@ std::vector<core::PlanNodeId> DriverFactory::needsNestedLoopJoinBridges()
       mixedExecutionModeNestedLoopJoinNodeIds,
       [](const core::PlanNodePtr& node) {
         return std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(
+                   node) != nullptr;
+      });
+}
+
+std::vector<core::PlanNodeId> DriverFactory::needsVectorSearchJoinBridges()
+    const {
+  return collectJoinBridgeNodeIds(
+      planNodes,
+      groupedExecution,
+      mixedExecutionModeVectorSearchJoinNodeIds,
+      [](const core::PlanNodePtr& node) {
+        return std::dynamic_pointer_cast<const core::VectorSearchJoinNode>(
                    node) != nullptr;
       });
 }

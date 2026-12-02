@@ -26,7 +26,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/encode/Base64.h"
-#include "velox/connectors/hive/FileSplitReader.h"
+#include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/type/Type.h"
@@ -85,6 +85,8 @@ bool shouldSkipBySequenceNumber(
 CudfIcebergSplitReader::CudfIcebergSplitReader(
     std::shared_ptr<CudfHiveConnectorSplit> split,
     std::shared_ptr<const velox_iceberg::HiveIcebergSplit> icebergSplit,
+    std::unordered_set<std::string> partitionColumnNames,
+    std::unordered_map<std::string, int32_t> sourceFieldIds,
     std::shared_ptr<const velox_hive::HiveTableHandle> tableHandle,
     const RowTypePtr& outputType,
     const std::vector<std::string>& readColumnNames,
@@ -110,6 +112,8 @@ CudfIcebergSplitReader::CudfIcebergSplitReader(
           ioStats,
           subfieldFilterAst),
       icebergSplit_(std::move(icebergSplit)),
+      partitionColumnNames_(std::move(partitionColumnNames)),
+      sourceFieldIds_(std::move(sourceFieldIds)),
       hiveConfig_(hiveConfig),
       subfieldFilters_(subfieldFilters) {
   VELOX_CHECK_NOT_NULL(subfieldFilters_);
@@ -124,6 +128,7 @@ void CudfIcebergSplitReader::resetSplit() {
   equalityDeleteFileReaders_.clear();
   extraEqualityColumns_.clear();
   injectedColumns_.clear();
+  injectedTimestampType_.reset();
   skipSplit_ = false;
   transformedPushdownFilter_.reset();
   transformedLogicalFilter_.reset();
@@ -180,10 +185,6 @@ const cudf::ast::expression* CudfIcebergSplitReader::deferredFilter() const {
 
 void CudfIcebergSplitReader::prepareSplitInternal(
     dwio::common::RuntimeStats& runtimeStats) {
-  // Base `prepareSplit` already called `resetSplit()` through virtual
-  // dispatch, which for this class clears both the iceberg-specific state
-  // and the base reader state.
-
   // Read file metadata and cache schema information
   cacheSchemaFromMetadata();
 
@@ -283,8 +284,8 @@ void CudfIcebergSplitReader::prepareSubfieldFilter() {
     return;
   }
 
-  // A `PushdownFilterBuilder` may have rebuilt the pushed filter against the
-  // split's physical decimal types. The deferred filter runs over the assembled
+  // The pushed filter may have been rebuilt against the split's physical
+  // decimal types. The deferred filter runs over the assembled
   // table instead, so it has to come from the logical filter. Both are built
   // from the same subfield filters, so both fold the same way.
   auto* logicalFilter = subfieldFilterAst();
@@ -340,7 +341,7 @@ std::unique_ptr<cudf::column> CudfIcebergSplitReader::makeRowIndex(
       numRows,
       cudf::mask_state::UNALLOCATED,
       stream_,
-      get_temp_mr());
+      tempMrs());
   fillSequence<uint64_t>(
       rowIndex->mutable_view(),
       baseReadOffset_,
@@ -416,9 +417,9 @@ CudfIcebergSplitReader::readNextChunk() {
     // Allocate deletion mask column if needed (nothing is deleted)
     if (not deleteMask_ or std::cmp_less(deleteMask_->size(), numRows)) {
       auto false_scalar =
-          cudf::numeric_scalar<bool>(false, true, stream_, get_temp_mr());
+          cudf::numeric_scalar<bool>(false, true, stream_, tempMrs());
       deleteMask_ = cudf::make_column_from_scalar(
-          false_scalar, numRows, stream_, get_temp_mr());
+          false_scalar, numRows, stream_, tempMrs());
     } else {
       // Clear the bitmap
       CUDF_CUDA_TRY(cudaMemsetAsync(
@@ -464,7 +465,7 @@ CudfIcebergSplitReader::readNextChunk() {
     if (cudfTable->num_columns() > 0) {
       const auto deleteMr = deferredFilter() ? get_temp_mr() : get_output_mr();
       cudfTable = cudf::apply_deletion_mask(
-          cudfTable->view(), deleteMaskView_, stream_, deleteMr);
+          cudfTable->view(), deleteMaskView_, stream_, withTempMr(deleteMr));
     }
   }
 
@@ -494,10 +495,13 @@ CudfIcebergSplitReader::readNextChunk() {
 
   // Apply the deferred subfield filter.
   if (deferred) {
-    auto filterMask = cudf::compute_column(
-        cudfTable->view(), *deferred, stream_, get_temp_mr());
+    auto filterMask =
+        cudf::compute_column(cudfTable->view(), *deferred, stream_, tempMrs());
     cudfTable = cudf::apply_retention_mask(
-        cudfTable->view(), filterMask->view(), stream_, get_output_mr());
+        cudfTable->view(),
+        filterMask->view(),
+        stream_,
+        withTempMr(get_output_mr()));
   }
 
   // Update the base read offset
@@ -631,7 +635,8 @@ void CudfIcebergSplitReader::setupDeleteFileReaders(
             ioStats_,
             runtimeStats,
             /*splitOffset=*/0,
-            icebergSplit_->connectorId));
+            icebergSplit_->connectorId,
+            /*fileReadOps=*/folly::F14FastMap<std::string, std::string>{}));
   }
 
   for (const auto& [deleteFile, keyNames, keyTypes] : equalityDeleteFiles_) {
@@ -647,13 +652,12 @@ void CudfIcebergSplitReader::setupDeleteFileReaders(
             hiveConfig_,
             ioStatistics_,
             ioStats_,
-            runtimeStats,
             icebergSplit_->connectorId));
   }
 
   if (deletionVectorFile_ != nullptr) {
-    deletionVectorReader_ =
-        std::make_unique<CudfDeletionVectorReader>(*deletionVectorFile_);
+    deletionVectorReader_ = std::make_unique<CudfDeletionVectorReader>(
+        *deletionVectorFile_, hiveConfig_->config());
   }
 }
 
@@ -773,13 +777,14 @@ void CudfIcebergSplitReader::setupEqualityColumnKeys() {
   for (const auto& deleteFile : equalityDeleteFiles_) {
     for (size_t i = 0; i < deleteFile.keyNames.size(); ++i) {
       const auto& columnName = deleteFile.keyNames[i];
-      if (icebergSplit_->partitionKeys.contains(columnName) or
-          not fileColumnNames_.contains(columnName)) {
-        VELOX_NYI(
-            "Equality deletes on partition columns or columns "
-            "missing from the data file are not yet supported: {}",
-            columnName);
-      }
+      // A physical key column is read even if a partition field shares its
+      // name. Keys absent from the file, including Hive partition columns,
+      // are unsupported.
+      VELOX_NYI_CHECK(
+          fileColumnNames_.contains(columnName),
+          "Equality deletes on partition columns or columns "
+          "missing from the data file are not yet supported: {}",
+          columnName);
       // Insert column name into readColumnSet if not already present
       if (readColumnSet.insert(columnName).second) {
         extraEqualityColumns_.push_back(columnName);
@@ -808,18 +813,29 @@ void CudfIcebergSplitReader::adaptColumns() {
         iter != split_->infoColumns.end()) {
       injectedColumns_.push_back({i, fieldName, iter->second, veloxType});
       injectedNames.insert(fieldName);
-    } else if (auto it = icebergSplit_->partitionKeys.find(fieldName);
-               it != icebergSplit_->partitionKeys.end()) {
-      // Partition columns: Hive migrated table. In Hive-written data
-      // files, partition column values are stored in partition metadata
-      // rather than in the data file itself, following Hive's
-      // partitioning convention.
-      injectedColumns_.push_back({i, fieldName, it->second, veloxType});
-      injectedNames.insert(fieldName);
     } else if (not fileColumnNames_.contains(fieldName)) {
-      // Schema evolution: Column was added after the data file was written
-      // and doesn't exist in older data files.
-      injectedColumns_.push_back({i, fieldName, std::nullopt, veloxType});
+      // Hive-migrated partition columns are absent from data files and take
+      // the split's partition value. The file's identity partition value is
+      // keyed by source field ID and applies even if the current spec no
+      // longer partitions by this column. Any other missing column was added
+      // after the file was written and reads as NULL, even if a transformed
+      // partition field shares its name.
+      auto partitionValue = std::optional<std::string>{};
+      const auto& identityKeys = icebergSplit_->identityPartitionKeys;
+      const auto fieldIdIter = sourceFieldIds_.find(fieldName);
+      const auto identityIter = fieldIdIter == sourceFieldIds_.end()
+          ? identityKeys.end()
+          : identityKeys.find(fieldIdIter->second);
+      if (identityIter != identityKeys.end()) {
+        partitionValue = identityIter->second;
+      } else if (partitionColumnNames_.contains(fieldName)) {
+        if (const auto partitionIter =
+                icebergSplit_->partitionKeys.find(fieldName);
+            partitionIter != icebergSplit_->partitionKeys.end()) {
+          partitionValue = partitionIter->second;
+        }
+      }
+      injectedColumns_.push_back({i, fieldName, partitionValue, veloxType});
       injectedNames.insert(fieldName);
     }
   }
@@ -847,6 +863,8 @@ void CudfIcebergSplitReader::adaptColumns() {
         [](const auto& a, const auto& b) {
           return a.outputIndex < b.outputIndex;
         });
+    injectedTimestampType_ = constantTimestampType(
+        cudfHiveConfig(), connectorQueryCtx_->sessionProperties());
   }
 }
 
@@ -858,7 +876,7 @@ bool CudfIcebergSplitReader::readTimestampAsLocalTime() const {
 std::unique_ptr<cudf::scalar> CudfIcebergSplitReader::makeInjectedScalar(
     const InjectedColumn& col) const {
   try {
-    const VectorPtr constant = velox::connector::hive::newConstantFromString(
+    const VectorPtr constant = velox::connector::newConstantFromString(
         col.veloxType,
         col.partitionValue,
         connectorQueryCtx_->memoryPool(),
@@ -867,7 +885,7 @@ std::unique_ptr<cudf::scalar> CudfIcebergSplitReader::makeInjectedScalar(
     return cudf_velox::makeScalarFromConstantExpr(
         std::make_shared<core::ConstantTypedExpr>(constant),
         connectorQueryCtx_->memoryPool(),
-        std::nullopt,
+        col.veloxType->isTimestamp() ? injectedTimestampType_ : std::nullopt,
         stream_);
   } catch (const std::exception& e) {
     VELOX_USER_FAIL(
@@ -901,7 +919,8 @@ std::unique_ptr<cudf::table> CudfIcebergSplitReader::buildOutputTable(
         injectedColIter->outputIndex == outIdx) {
       auto scalar = makeInjectedScalar(*injectedColIter++);
       output.push_back(
-          cudf::make_column_from_scalar(*scalar, numRows, stream_, mr));
+          cudf::make_column_from_scalar(
+              *scalar, numRows, stream_, withTempMr(mr)));
     } else {
       VELOX_CHECK(
           dataColIter != columns.end(),
