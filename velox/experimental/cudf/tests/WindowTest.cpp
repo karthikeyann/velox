@@ -2421,6 +2421,21 @@ TEST_F(CudfWindowTest, customComparisonWindowKeysFallback) {
         "Replacement with cuDF operator failed: keys need custom comparison: "
         "ROW[\"ts\"] of type TIMESTAMP WITH TIME ZONE");
   }
+
+  // min and max order the values of their argument.
+  for (const auto& function : {"min", "max"}) {
+    SCOPED_TRACE(function);
+    auto plan = PlanBuilder()
+                    .values({data})
+                    .window({fmt::format(
+                        "{}(ts) over (partition by id) as m", function)})
+                    .planNode();
+
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan).copyResults(pool()),
+        "Replacement with cuDF operator failed: keys need custom comparison: "
+        "ROW[\"ts\"] of type TIMESTAMP WITH TIME ZONE");
+  }
 }
 
 TEST_F(CudfWindowTest, orderedGlobalFullPartitionAverageNumericInputs) {

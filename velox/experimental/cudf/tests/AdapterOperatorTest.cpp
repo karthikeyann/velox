@@ -523,6 +523,14 @@ TEST_F(AdapterOperatorTest, keyedAdaptersDeclareComparisonKeys) {
          source("")
              .window({"count(v) over (partition by v order by k)"})
              .planNode()},
+        {{"Window"},
+         source("").window({"min(k) over (partition by v)"}).planNode()},
+        {{"Window"},
+         source("").window({"max(k) over (partition by v)"}).planNode()},
+        {{"LocalPartition", "LocalExchange"},
+         PlanBuilder(idGenerator)
+             .localPartition({"k"}, {source("").planNode()})
+             .planNode()},
     };
   };
 

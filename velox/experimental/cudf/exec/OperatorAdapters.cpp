@@ -136,6 +136,26 @@ std::vector<core::TypedExprPtr> localMergeComparisonKeys(
   return toComparisonKeys(node->sortingKeys(), {});
 }
 
+// LocalPartition and LocalExchange must declare the same keys, or the exchange
+// queues carry vectors of one kind and the consumer expects the other.
+std::vector<core::TypedExprPtr> localPartitionComparisonKeys(
+    const core::PlanNodePtr& planNode) {
+  auto node =
+      std::dynamic_pointer_cast<const core::LocalPartitionNode>(planNode);
+  if (!node) {
+    return {};
+  }
+  const auto& rowType = node->outputType();
+  std::vector<core::TypedExprPtr> keys;
+  for (const auto channel :
+       CudfLocalPartition::hashPartitionKeyChannels(*node)) {
+    keys.push_back(
+        std::make_shared<core::FieldAccessTypedExpr>(
+            rowType->childAt(channel), rowType->nameOf(channel)));
+  }
+  return keys;
+}
+
 } // namespace
 
 core::TypedExprPtr OperatorAdapter::findCustomComparisonKey(
@@ -1032,6 +1052,11 @@ class LocalPartitionAdapter : public OperatorAdapter {
     return canRun;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    return localPartitionComparisonKeys(planNode);
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -1094,6 +1119,11 @@ class LocalExchangeAdapter : public OperatorAdapter {
           planNode->id());
     }
     return canRun;
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    return localPartitionComparisonKeys(planNode);
   }
 
   bool acceptsGpuInput() const override {
@@ -1470,7 +1500,17 @@ class WindowAdapter : public OperatorAdapter {
     if (!node) {
       return {};
     }
-    return toComparisonKeys(node->partitionKeys(), node->sortingKeys());
+    auto keys = toComparisonKeys(node->partitionKeys(), node->sortingKeys());
+    // min and max order the values of their argument.
+    const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
+    for (const auto& function : node->windowFunctions()) {
+      const auto& call = function.functionCall;
+      const auto name = stripFunctionPrefix(call->name(), prefix);
+      if (name == "min" || name == "max") {
+        keys.insert(keys.end(), call->inputs().begin(), call->inputs().end());
+      }
+    }
+    return keys;
   }
 
   bool acceptsGpuInput() const override {

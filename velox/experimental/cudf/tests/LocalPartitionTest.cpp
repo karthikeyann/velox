@@ -24,6 +24,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 #include <cudf/partitioning.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -296,6 +297,22 @@ TEST_F(LocalPartitionTest, unsupportedPartitionSpecIntoTopN) {
   AssertQueryBuilder queryBuilder(op, duckDbQueryRunner_);
   queryBuilder.maxDrivers(2);
   queryBuilder.assertResults("SELECT c0 FROM tmp ORDER BY c0 DESC LIMIT 10");
+}
+
+// cuDF would hash the packed bits of a TIMESTAMP WITH TIME ZONE key and send
+// two zone encodings of one instant to different partitions.
+TEST_F(LocalPartitionTest, customComparisonKeyFallback) {
+  auto data = makeRowVector(
+      {"id", "ts"},
+      {makeFlatVector<int32_t>({1, 2}),
+       makeFlatVector<int64_t>(
+           {pack(12'345, 1), pack(12'345, 2)}, TIMESTAMP_WITH_TIME_ZONE())});
+  auto plan = PlanBuilder().values({data}).localPartition({"ts"}).planNode();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan).copyResults(pool()),
+      "Replacement with cuDF operator failed: keys need custom comparison: "
+      "\"ts\" of type TIMESTAMP WITH TIME ZONE");
 }
 
 TEST_F(LocalPartitionTest, unionAllLocalExchange) {
