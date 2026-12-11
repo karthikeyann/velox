@@ -649,6 +649,28 @@ TEST_F(UcxPartitionedOutputTest, routesNullPartitionKeysByHashWithoutTheFlag) {
   EXPECT_EQ(totalNullKeys, static_cast<int>(nullRows.size()));
 }
 
+// A constant partition key must enter the hash for senders of one join to
+// agree on destinations, which the column hash here cannot do.
+TEST_F(UcxPartitionedOutputTest, constantPartitionKeyIsNotSupported) {
+  auto task = createPartitionedOutputTask(
+      taskId_,
+      pool_,
+      UcxTestData::kTestRowType,
+      kNumPartitions,
+      {"1", "c0"},
+      FOUR_GBYTES);
+  queueManager_->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      kNumPartitions,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+
+  VELOX_ASSERT_THROW(
+      makePartitionedOutput(task),
+      "UCX partitioned output does not support a constant partition key");
+}
+
 // The "and any" half of the contract, which no existing test covers: with no
 // null keys at all, one arbitrary row still reaches every destination.
 TEST_F(UcxPartitionedOutputTest, replicatesOneArbitraryRowWithNullFreeKeys) {
