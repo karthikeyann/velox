@@ -108,6 +108,10 @@ createMemoryResource(std::string_view mode, int percent);
 /// @param device The CUDA device ordinal that was current during registration.
 void setCudfContextDevice(int device);
 
+/// Returns the CUDA device recorded by setCudfContextDevice(). Throws if cuDF
+/// is not registered.
+[[nodiscard]] int cudfContextDevice();
+
 /// Binds the primary CUDA context on the calling thread for the registered
 /// device, rebinding when cuDF is registered on another device.
 /// Needed as `cuda::stream_ref` uses the driver API, which does not lazily

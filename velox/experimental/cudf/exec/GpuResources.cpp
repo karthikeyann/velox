@@ -249,30 +249,35 @@ cudf::detail::cuda_stream_pool& cudfGlobalStreamPool() {
 namespace {
 
 // Device owning the registration-time primary context
-int cudfContextDevice = -1;
+int contextDevice = -1;
 
 } // namespace
 
 void setCudfContextDevice(int device) {
-  cudfContextDevice = device;
+  contextDevice = device;
+}
+
+int cudfContextDevice() {
+  // Device is recorded by setCudfContextDevice() from registerCudf().
+  VELOX_CHECK_GE(
+      contextDevice,
+      0,
+      "cuDF is not yet registered. Please call registerCudf() first.");
+  return contextDevice;
 }
 
 void ensureCudaContextForThread() {
-  // Device is recorded by setCudfContextDevice() from registerCudf().
-  VELOX_CHECK_GE(
-      cudfContextDevice,
-      0,
-      "cuDF is not yet registered. Please call registerCudf() first.");
+  const auto device = cudfContextDevice();
   static thread_local int threadDevice = -1;
-  if (threadDevice == cudfContextDevice) {
+  if (threadDevice == device) {
     return;
   }
 
   VELOX_CHECK_EQ(
       static_cast<int>(cudaSuccess),
-      static_cast<int>(cudaSetDevice(cudfContextDevice)),
+      static_cast<int>(cudaSetDevice(device)),
       "Failed to set CUDA device for cuDF worker thread",
-      cudfContextDevice);
+      device);
   VELOX_CHECK_EQ(
       static_cast<int>(cudaSuccess),
       static_cast<int>(cudaFree(nullptr)),
@@ -282,7 +287,7 @@ void ensureCudaContextForThread() {
       static_cast<int>(cudaSuccess),
       static_cast<int>(cudaGetDevice(&boundDevice)),
       "Failed to get current CUDA device ordinal");
-  VELOX_CHECK_EQ(boundDevice, cudfContextDevice);
+  VELOX_CHECK_EQ(boundDevice, device);
 
   threadDevice = boundDevice;
 }

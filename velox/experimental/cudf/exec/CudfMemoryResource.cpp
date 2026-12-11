@@ -22,8 +22,6 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/core/QueryCtx.h"
 
-#include <rmm/cuda_device.hpp>
-
 #include <fmt/format.h>
 
 #include <mutex>
@@ -123,10 +121,10 @@ namespace {
 constexpr std::string_view kCudfExchangeMemoryResourcesKey{
     "cudfExchangeMemoryResources"};
 
-// Exchange resources of one query, one per CUDA device, owned by the
-// QueryCtx's registries. Packed buffers hold copies of the resources, so a
-// resource and its pool outlive the query until the last packed buffer is
-// freed.
+// Exchange resources of one query, one per device cuDF has been registered on,
+// owned by the QueryCtx's registries. Packed buffers hold copies of the
+// resources, so a resource and its pool outlive the query until the last packed
+// buffer is freed.
 class CudfExchangeMemoryResources {
  public:
   explicit CudfExchangeMemoryResources(
@@ -175,7 +173,7 @@ class CudfExchangeMemoryResources {
   const std::weak_ptr<memory::MemoryPool> queryRootPool_;
   // Guards 'resources_'.
   mutable std::mutex mutex_;
-  // Keyed by CUDA device.
+  // Keyed by the device cuDF was registered on when the resource was created.
   std::unordered_map<int, Resource> resources_;
 };
 
@@ -239,7 +237,7 @@ std::optional<CudfMemoryResource> cudfExchangeOutputMemoryResource(
   return exchangeMemoryResources(queryCtx, queryRootPool)
       ->resourceFor(
           queryRootPool,
-          rmm::get_current_cuda_device().value(),
+          cudfContextDevice(),
           std::move(resourceOwner),
           *output_mr_);
 }
@@ -255,7 +253,7 @@ std::shared_ptr<memory::MemoryPool> testingCudfExchangeMemoryPool(
   if (!resources || !resources->belongsTo(*queryRootPool)) {
     return nullptr;
   }
-  return resources->pool(rmm::get_current_cuda_device().value());
+  return resources->pool(cudfContextDevice());
 }
 
 } // namespace facebook::velox::cudf_velox

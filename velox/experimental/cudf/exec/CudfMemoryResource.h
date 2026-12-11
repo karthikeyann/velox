@@ -118,14 +118,15 @@ std::shared_ptr<memory::CustomMemoryResource> cudfCustomMemoryResource(
     const core::QueryCtx& queryCtx);
 
 /// Returns the resource for packed UCX exchange output of 'queryCtx' on the
-/// current CUDA device. It charges a leaf of the query's `gpu` custom root
-/// that all exchange operators of the query share. Returns std::nullopt for
-/// queries without a `gpu` custom pool.
+/// device cuDF is registered on, whichever device the calling thread has
+/// current. It charges a leaf of the query's `gpu` custom root that all
+/// exchange operators of the query share. Returns std::nullopt for queries
+/// without a `gpu` custom pool.
 std::optional<CudfMemoryResource> cudfExchangeOutputMemoryResource(
     core::QueryCtx& queryCtx);
 
-/// Returns the pool cudfExchangeOutputMemoryResource() charges on the current
-/// CUDA device, or nullptr if it has not created that resource.
+/// Returns the pool cudfExchangeOutputMemoryResource() charges on the device
+/// cuDF is registered on, or nullptr if it has not created that resource.
 std::shared_ptr<memory::MemoryPool> testingCudfExchangeMemoryPool(
     const core::QueryCtx& queryCtx);
 

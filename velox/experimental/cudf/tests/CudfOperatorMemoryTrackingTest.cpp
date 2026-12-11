@@ -33,6 +33,10 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/cuda_device.hpp>
+
+#include <cuda.h>
+
 #include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 
@@ -42,6 +46,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +76,21 @@ void exerciseLegacyTemporaryAllocation() {
       cudf::get_default_stream(), kTempBytes, kAlignment);
   currentResource.deallocate(
       cudf::get_default_stream(), temporary, kTempBytes, kAlignment);
+}
+
+// Adds 'method' to 'unboundMethods' unless the calling thread has a current
+// CUDA context on the device cuDF is registered on. cuDF needs that context
+// before it can launch work on a stream.
+void recordUnboundContext(
+    std::string_view method,
+    std::set<std::string>& unboundMethods) {
+  CUcontext context{nullptr};
+  const bool bound = cuCtxGetCurrent(&context) == CUDA_SUCCESS &&
+      context != nullptr &&
+      rmm::get_current_cuda_device().value() == cudfContextDevice();
+  if (!bound) {
+    unboundMethods.emplace(method);
+  }
 }
 
 // Calls 'visitor' for every leaf pool under 'pool'.
@@ -125,21 +146,30 @@ class TestCudfOperator final : public CudfOperatorBase {
     return std::exchange(outputAllocation_, std::nullopt).value();
   }
 
+  // Lifecycle methods that ran before cuDF's device was bound to their thread.
+  const std::set<std::string>& unboundMethods() const {
+    return unboundMethods_;
+  }
+
  protected:
   void doInitialize() override {
+    recordUnboundContext("initialize", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
   }
 
   exec::BlockingReason doIsBlocked(ContinueFuture* /*future*/) override {
+    recordUnboundContext("isBlocked", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     return exec::BlockingReason::kNotBlocked;
   }
 
   void doAddInput(RowVectorPtr /*input*/) override {
+    recordUnboundContext("addInput", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
   }
 
   RowVectorPtr doGetOutput() override {
+    recordUnboundContext("getOutput", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     constexpr std::size_t kOutputBytes = 512;
     constexpr auto kAlignment = alignof(std::max_align_t);
@@ -152,17 +182,20 @@ class TestCudfOperator final : public CudfOperatorBase {
   }
 
   void doNoMoreInput() override {
+    recordUnboundContext("noMoreInput", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     Operator::noMoreInput();
   }
 
   void doClose() override {
+    recordUnboundContext("close", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     Operator::close();
   }
 
  private:
   std::optional<OutputAllocation> outputAllocation_;
+  std::set<std::string> unboundMethods_;
 };
 
 class TestCudfSourceOperator final : public CudfSourceOperatorBase {
@@ -187,25 +220,37 @@ class TestCudfSourceOperator final : public CudfSourceOperatorBase {
     return customPool(kCudfMemoryResourceTag);
   }
 
+  // Lifecycle methods that ran before cuDF's device was bound to their thread.
+  const std::set<std::string>& unboundMethods() const {
+    return unboundMethods_;
+  }
+
  protected:
   void doInitialize() override {
+    recordUnboundContext("initialize", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
   }
 
   exec::BlockingReason doIsBlocked(ContinueFuture* /*future*/) override {
+    recordUnboundContext("isBlocked", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     return exec::BlockingReason::kNotBlocked;
   }
 
   RowVectorPtr doGetOutput() override {
+    recordUnboundContext("getOutput", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     return nullptr;
   }
 
   void doClose() override {
+    recordUnboundContext("close", unboundMethods_);
     exerciseLegacyTemporaryAllocation();
     SourceOperator::close();
   }
+
+ private:
+  std::set<std::string> unboundMethods_;
 };
 
 class CudfOperatorMemoryTrackingTest : public exec::test::OperatorTestBase {
@@ -363,6 +408,61 @@ TEST_F(CudfOperatorMemoryTrackingTest, scopesEverySourceLifecycleMethod) {
   EXPECT_EQ(stats.numExternalAllocs, kLifecycleTemporaries);
   EXPECT_EQ(stats.numExternalFrees, kLifecycleTemporaries);
   EXPECT_EQ(gpuPool->usedBytes(), 0);
+}
+
+// A driver thread may call any lifecycle method first, so each one binds cuDF's
+// device before the operator's own code runs.
+TEST_F(CudfOperatorMemoryTrackingTest, bindsCudfDeviceInEveryLifecycleMethod) {
+  auto resourceOwner = makeCustomResource(1L << 30);
+  auto queryCtx = makeTrackedQueryCtx(
+      resourceOwner,
+      memory::memoryManager()->addCustomRootPool(
+          "cudfOperatorDeviceBinding.gpu", resourceOwner),
+      "cudf-operator-device-binding");
+  const core::PlanNodeId planNodeId{"values"};
+  auto input = makeRowVector({makeFlatVector<int64_t>({1})});
+  const auto outputType =
+      std::dynamic_pointer_cast<const RowType>(input->type());
+  auto runOnNewThread = [](const std::function<void()>& call) {
+    std::thread(call).join();
+  };
+
+  {
+    auto driver = makeDriver(queryCtx, input, planNodeId);
+    TestCudfOperator testOperator{
+        0, driver->driverCtx(), outputType, planNodeId};
+    runOnNewThread([&] { testOperator.initialize(); });
+    runOnNewThread([&] {
+      ContinueFuture future;
+      testOperator.isBlocked(&future);
+    });
+    runOnNewThread([&] { testOperator.addInput(nullptr); });
+    runOnNewThread([&] { testOperator.getOutput(); });
+    runOnNewThread([&] { testOperator.noMoreInput(); });
+    runOnNewThread([&] { testOperator.close(); });
+
+    auto output = testOperator.releaseOutputAllocation();
+    output.resource.deallocate(
+        cudf::get_default_stream(),
+        output.pointer,
+        output.bytes,
+        alignof(std::max_align_t));
+    EXPECT_THAT(testOperator.unboundMethods(), testing::IsEmpty());
+  }
+
+  {
+    auto driver = makeDriver(queryCtx, input, planNodeId);
+    TestCudfSourceOperator testOperator{
+        0, driver->driverCtx(), outputType, planNodeId};
+    runOnNewThread([&] { testOperator.initialize(); });
+    runOnNewThread([&] {
+      ContinueFuture future;
+      testOperator.isBlocked(&future);
+    });
+    runOnNewThread([&] { testOperator.getOutput(); });
+    runOnNewThread([&] { testOperator.close(); });
+    EXPECT_THAT(testOperator.unboundMethods(), testing::IsEmpty());
+  }
 }
 
 TEST_F(CudfOperatorMemoryTrackingTest, chargesEveryCudfOperatorOfAPlan) {

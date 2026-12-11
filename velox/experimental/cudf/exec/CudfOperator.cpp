@@ -32,8 +32,12 @@ CudfOperatorMemoryResources::CudfOperatorMemoryResources(
 
   auto resourceOwner = cudfCustomMemoryResource(*driverCtx->task->queryCtx());
   VELOX_CHECK(
-      mr_.has_value() && output_mr_.has_value(),
+      mr_.has_value(),
       "cuDF memory resources are not initialized; call registerCudf() first");
+  VELOX_CHECK(
+      output_mr_.has_value(),
+      "cuDF output memory resource is not initialized; call registerCudf() "
+      "first");
   auto pool = gpuPool->shared_from_this();
   temp_.emplace(*mr_, pool, resourceOwner);
   if (*mr_ != *output_mr_) {

@@ -32,9 +32,11 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <fmt/format.h>
 #include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
@@ -194,7 +196,7 @@ class CudfMemoryResourceTest : public testing::Test {
   }
 };
 
-TEST_F(CudfMemoryResourceTest, ReportsAcrossThreadsAndRollsBackFailure) {
+TEST_F(CudfMemoryResourceTest, reportsAcrossThreadsAndRollsBackFailure) {
   auto root = memory::memoryManager()->addRootPool();
   auto pool = root->addLeafChild("cudfMemoryResourceTest");
   auto state = std::make_shared<HostBackedResourceState>();
@@ -247,7 +249,7 @@ TEST_F(CudfMemoryResourceTest, ReportsAcrossThreadsAndRollsBackFailure) {
   EXPECT_EQ(pool->usedBytes(), 0);
 }
 
-TEST_F(CudfMemoryResourceTest, RetainsCompleteCustomPoolHierarchyAndOwner) {
+TEST_F(CudfMemoryResourceTest, retainsCompleteCustomPoolHierarchyAndOwner) {
   auto state = std::make_shared<HostBackedResourceState>();
   auto owner = makeCustomResource();
   auto root = memory::memoryManager()->addCustomRootPool(
@@ -295,7 +297,7 @@ TEST_F(CudfMemoryResourceTest, RetainsCompleteCustomPoolHierarchyAndOwner) {
   EXPECT_TRUE(weakOwner.expired());
 }
 
-TEST_F(CudfMemoryResourceTest, RejectsAggregateAccountingPool) {
+TEST_F(CudfMemoryResourceTest, rejectsAggregateAccountingPool) {
   auto root = memory::memoryManager()->addRootPool();
   auto state = std::make_shared<HostBackedResourceState>();
   VELOX_ASSERT_THROW(
@@ -303,7 +305,7 @@ TEST_F(CudfMemoryResourceTest, RejectsAggregateAccountingPool) {
       "cuDF memory accounting requires a leaf pool");
 }
 
-TEST_F(CudfMemoryResourceTest, RejectsNonThreadSafeAccountingPool) {
+TEST_F(CudfMemoryResourceTest, rejectsNonThreadSafeAccountingPool) {
   auto root = memory::memoryManager()->addRootPool();
   auto pool = root->addLeafChild("nonThreadSafe", false);
   auto state = std::make_shared<HostBackedResourceState>();
@@ -312,7 +314,7 @@ TEST_F(CudfMemoryResourceTest, RejectsNonThreadSafeAccountingPool) {
       "cuDF memory accounting requires a thread-safe pool");
 }
 
-TEST_F(CudfMemoryResourceTest, ReservationAndExternalAccountingCoexist) {
+TEST_F(CudfMemoryResourceTest, reservationAndExternalAccountingCoexist) {
   auto root = memory::memoryManager()->addRootPool();
   auto pool = root->addLeafChild("cudfMemoryResourceReservationTest");
   auto state = std::make_shared<HostBackedResourceState>();
@@ -333,7 +335,7 @@ TEST_F(CudfMemoryResourceTest, ReservationAndExternalAccountingCoexist) {
   EXPECT_EQ(pool->reservedBytes(), 0);
 }
 
-TEST_F(CudfMemoryResourceTest, ScopedSelectionSupportsNesting) {
+TEST_F(CudfMemoryResourceTest, scopedSelectionSupportsNesting) {
   auto stateA = std::make_shared<HostBackedResourceState>();
   auto stateB = std::make_shared<HostBackedResourceState>();
   cuda::mr::any_resource<cuda::mr::device_accessible> resourceA{
@@ -359,7 +361,7 @@ TEST_F(CudfMemoryResourceTest, ScopedSelectionSupportsNesting) {
 
 TEST_F(
     CudfMemoryResourceTest,
-    CurrentResourceRoutesOperationalAllocationsButNotOutputs) {
+    currentResourceRoutesOperationalAllocationsButNotOutputs) {
   constexpr std::size_t kTempBytes = 256;
   constexpr std::size_t kOutputBytes = 512;
   constexpr auto kAlignment = alignof(std::max_align_t);
@@ -441,7 +443,7 @@ TEST_F(
   EXPECT_EQ(outputPool->usedBytes(), 0);
 }
 
-TEST_F(CudfMemoryResourceTest, CurrentResourceUsesCallingThreadScope) {
+TEST_F(CudfMemoryResourceTest, currentResourceUsesCallingThreadScope) {
   constexpr std::size_t kBytes = 384;
   constexpr auto kAlignment = alignof(std::max_align_t);
 
@@ -490,7 +492,7 @@ TEST_F(CudfMemoryResourceTest, CurrentResourceUsesCallingThreadScope) {
   EXPECT_EQ(fallbackState->liveBytes, 0);
 }
 
-TEST_F(CudfMemoryResourceTest, ScopedSelectionIsThreadLocal) {
+TEST_F(CudfMemoryResourceTest, scopedSelectionIsThreadLocal) {
   auto stateA = std::make_shared<HostBackedResourceState>();
   auto stateB = std::make_shared<HostBackedResourceState>();
   cuda::mr::any_resource<cuda::mr::device_accessible> resourceA{
@@ -523,7 +525,7 @@ TEST_F(CudfMemoryResourceTest, ScopedSelectionIsThreadLocal) {
   EXPECT_TRUE(childSawOwnResources);
 }
 
-TEST_F(CudfMemoryResourceTest, OutputResourceRequiresRegistration) {
+TEST_F(CudfMemoryResourceTest, outputResourceRequiresRegistration) {
   auto savedOutputMr = std::exchange(output_mr_, std::nullopt);
   SCOPE_EXIT {
     output_mr_ = std::move(savedOutputMr);
@@ -533,7 +535,7 @@ TEST_F(CudfMemoryResourceTest, OutputResourceRequiresRegistration) {
       "cuDF memory resources are not initialized; call registerCudf() first");
 }
 
-TEST_F(CudfMemoryResourceTest, CurrentResourceKeepsScopedResourceUntilFree) {
+TEST_F(CudfMemoryResourceTest, currentResourceKeepsScopedResourceUntilFree) {
   constexpr std::size_t kBytes = 256;
   constexpr auto kAlignment = alignof(std::max_align_t);
 
@@ -570,13 +572,13 @@ TEST_F(CudfMemoryResourceTest, CurrentResourceKeepsScopedResourceUntilFree) {
   EXPECT_TRUE(weakPool.expired());
 }
 
-TEST_F(CudfMemoryResourceTest, ExchangeResourceRequiresTrackedQuery) {
+TEST_F(CudfMemoryResourceTest, exchangeResourceRequiresTrackedQuery) {
   auto queryCtx = core::QueryCtx::Builder().queryId("untracked").build();
   EXPECT_FALSE(cudfExchangeOutputMemoryResource(*queryCtx).has_value());
   EXPECT_EQ(testingCudfExchangeMemoryPool(*queryCtx), nullptr);
 }
 
-TEST_F(CudfMemoryResourceTest, ExchangeResourcesAreScopedByQueryRoot) {
+TEST_F(CudfMemoryResourceTest, exchangeResourcesAreScopedByQueryRoot) {
   int deviceCount = 0;
   if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0) {
     GTEST_SKIP() << "No CUDA device available";
@@ -587,6 +589,8 @@ TEST_F(CudfMemoryResourceTest, ExchangeResourcesAreScopedByQueryRoot) {
   SCOPE_EXIT {
     output_mr_ = std::move(savedOutputMr);
   };
+  const auto cudfDevice = rmm::get_current_cuda_device().value();
+  setCudfContextDevice(cudfDevice);
 
   auto ownerA = makeCustomResource();
   auto ownerB = makeCustomResource();
@@ -608,25 +612,37 @@ TEST_F(CudfMemoryResourceTest, ExchangeResourcesAreScopedByQueryRoot) {
   ASSERT_NE(exchangePoolB, nullptr);
   EXPECT_NE(exchangePoolA, exchangePoolB);
 
-  int originalDevice = 0;
-  CUDF_CUDA_TRY(cudaGetDevice(&originalDevice));
-  SCOPE_EXIT {
-    cudaSetDevice(originalDevice);
-  };
+  EXPECT_EQ(
+      exchangePoolA->name(), fmt::format("ucxExchange.device.{}", cudfDevice));
+
   if (deviceCount > 1) {
-    const auto otherDevice = (originalDevice + 1) % deviceCount;
+    const auto otherDevice = (cudfDevice + 1) % deviceCount;
+    SCOPE_EXIT {
+      cudaSetDevice(cudfDevice);
+      setCudfContextDevice(cudfDevice);
+    };
+
+    // A thread whose current device is another one, such as a driver thread
+    // that no cuDF operator has bound yet, gets the resource of cuDF's device.
     CUDF_CUDA_TRY(cudaSetDevice(otherDevice));
+    EXPECT_EQ(*exchangeMrA, *cudfExchangeOutputMemoryResource(*queryCtxA));
+    EXPECT_EQ(testingCudfExchangeMemoryPool(*queryCtxA), exchangePoolA);
+    CUDF_CUDA_TRY(cudaSetDevice(cudfDevice));
+
+    // cuDF registered on another device gets its own resource and pool.
+    setCudfContextDevice(otherDevice);
     auto exchangeMrOtherDevice = cudfExchangeOutputMemoryResource(*queryCtxA);
     ASSERT_TRUE(exchangeMrOtherDevice.has_value());
     EXPECT_NE(*exchangeMrA, *exchangeMrOtherDevice);
     auto exchangePoolOtherDevice = testingCudfExchangeMemoryPool(*queryCtxA);
     ASSERT_NE(exchangePoolOtherDevice, nullptr);
-    EXPECT_NE(exchangePoolA, exchangePoolOtherDevice);
-    CUDF_CUDA_TRY(cudaSetDevice(originalDevice));
+    EXPECT_EQ(
+        exchangePoolOtherDevice->name(),
+        fmt::format("ucxExchange.device.{}", otherDevice));
   }
 }
 
-TEST_F(CudfMemoryResourceTest, CopiedRegistriesDoNotShareExchangeResources) {
+TEST_F(CudfMemoryResourceTest, copiedRegistriesDoNotShareExchangeResources) {
   int deviceCount = 0;
   if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0) {
     GTEST_SKIP() << "No CUDA device available";
@@ -637,6 +653,8 @@ TEST_F(CudfMemoryResourceTest, CopiedRegistriesDoNotShareExchangeResources) {
   SCOPE_EXIT {
     output_mr_ = std::move(savedOutputMr);
   };
+  const auto cudfDevice = rmm::get_current_cuda_device().value();
+  setCudfContextDevice(cudfDevice);
 
   auto owner = makeCustomResource();
   auto source = makeTrackedQueryCtx(owner, "exchange-source");
@@ -662,7 +680,7 @@ TEST_F(CudfMemoryResourceTest, CopiedRegistriesDoNotShareExchangeResources) {
   EXPECT_EQ(testingCudfExchangeMemoryPool(*source), sourcePool);
 }
 
-TEST_F(CudfMemoryResourceTest, PackedGpuMemoryIsChargedToExchangePool) {
+TEST_F(CudfMemoryResourceTest, packedGpuMemoryIsChargedToExchangePool) {
   int deviceCount = 0;
   if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0) {
     GTEST_SKIP() << "No CUDA device available";
@@ -673,6 +691,8 @@ TEST_F(CudfMemoryResourceTest, PackedGpuMemoryIsChargedToExchangePool) {
   SCOPE_EXIT {
     output_mr_ = std::move(savedOutputMr);
   };
+  const auto cudfDevice = rmm::get_current_cuda_device().value();
+  setCudfContextDevice(cudfDevice);
 
   auto owner = makeCustomResource();
   std::weak_ptr<memory::CustomMemoryResource> weakOwner = owner;

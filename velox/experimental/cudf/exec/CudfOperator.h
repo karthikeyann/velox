@@ -108,8 +108,9 @@ class CudfOperator : public NvtxHelper {
 ///   - doClose()       -- releases resources; called by close()
 ///                        (defaults to Operator::close())
 ///
-/// This design scopes cuDF memory resources around every lifecycle call and
-/// applies NVTX profiling ranges uniformly. Subclasses override doInitialize()
+/// This design binds the cuDF device to the calling thread, scopes cuDF memory
+/// resources around every lifecycle call and applies NVTX profiling ranges
+/// uniformly. Subclasses override doInitialize()
 /// and doIsBlocked() instead of the final public methods. The
 /// nvtxMethods bitmask (NvtxMethodFlag) lets operators suppress NVTX ranges
 /// for do* methods they do not override, keeping nsys profiles clean.
@@ -145,6 +146,7 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
           std::nullopt);
 
   void initialize() final {
+    ensureCudaContextForThread();
     auto memoryResources = scopedMemoryResources();
     Operator::initialize();
     doInitialize();
@@ -152,6 +154,7 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
   }
 
   exec::BlockingReason isBlocked(ContinueFuture* future) final {
+    ensureCudaContextForThread();
     auto memoryResources = scopedMemoryResources();
     auto reason = doIsBlocked(future);
     checkCudaErrorInDebug();
@@ -231,8 +234,9 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
 /// This mirrors CudfOperatorBase but inherits from exec::SourceOperator instead
 /// of exec::Operator. Source operators never accept input (addInput/noMoreInput
 /// are disabled by SourceOperator). The public initialize, isBlocked, getOutput
-/// and close methods are final; they scope the operator's cuDF memory
-/// resources, add NVTX ranges and run checkCudaErrorInDebug.
+/// and close methods are final; they bind the cuDF device to the calling
+/// thread, scope the operator's cuDF memory resources, add NVTX ranges and run
+/// checkCudaErrorInDebug.
 ///
 /// Derived classes override:
 ///   - doInitialize()  -- performs subclass initialization; called by
@@ -255,6 +259,7 @@ class CudfSourceOperatorBase : public exec::SourceOperator, public NvtxHelper {
           NvtxMethodFlag::kClose);
 
   void initialize() final {
+    ensureCudaContextForThread();
     auto memoryResources = scopedMemoryResources();
     SourceOperator::initialize();
     doInitialize();
@@ -262,6 +267,7 @@ class CudfSourceOperatorBase : public exec::SourceOperator, public NvtxHelper {
   }
 
   exec::BlockingReason isBlocked(ContinueFuture* future) final {
+    ensureCudaContextForThread();
     auto memoryResources = scopedMemoryResources();
     auto reason = doIsBlocked(future);
     checkCudaErrorInDebug();

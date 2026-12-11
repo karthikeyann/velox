@@ -123,7 +123,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_operator_memory_tracking_test
   SOURCES Main.cpp CudfOperatorMemoryTrackingTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_memory
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_memory CUDA::cuda_driver
 )
 
 velox_add_cudf_test(
