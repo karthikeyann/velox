@@ -649,6 +649,35 @@ TEST_F(UcxPartitionedOutputTest, routesNullPartitionKeysByHashWithoutTheFlag) {
   EXPECT_EQ(totalNullKeys, static_cast<int>(nullRows.size()));
 }
 
+// A constant partition key hashes every row alike, so the column keys alone
+// route the rows, each to one destination.
+TEST_F(UcxPartitionedOutputTest, partitionsByColumnKeysBesideConstantKey) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = createPartitionedOutputTask(
+      taskId_,
+      pool_,
+      UcxTestData::kTestRowType,
+      kNumPartitions,
+      {"1", "c0"},
+      FOUR_GBYTES);
+  queueManager_->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      kNumPartitions,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+
+  const std::vector<int32_t> keyValues{10, 20, 30, 40, 50, 60};
+  runPartitionedOutput(task, makeKeyColumn(keyValues, {}, stream), stream);
+
+  std::vector<int32_t> delivered;
+  for (int destination = 0; destination < kNumPartitions; ++destination) {
+    const auto keys = drainKeyColumn(destination);
+    delivered.insert(delivered.end(), keys.begin(), keys.end());
+  }
+  EXPECT_THAT(delivered, testing::UnorderedElementsAreArray(keyValues));
+}
+
 // The "and any" half of the contract, which no existing test covers: with no
 // null keys at all, one arbitrary row still reaches every destination.
 TEST_F(UcxPartitionedOutputTest, replicatesOneArbitraryRowWithNullFreeKeys) {
