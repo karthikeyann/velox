@@ -36,19 +36,18 @@ MaterializedPartitionedOutput::MaterializedPartitionedOutput(
           operatorId,
           planNode->id(),
           "MaterializedPartitionedOutput"),
-      numDestinations_(planNode->numPartitions()),
-      broadcast_(planNode->isBroadcast()),
+      numDestinations_(
+          MaterializedOutputBufferManager::numPartitions(*planNode)),
       outputChannels_(calculateOutputChannels(
           planNode->inputType(),
           planNode->outputType(),
           planNode->outputType())),
       keyChannels_(toChannels(planNode->inputType(), planNode->keys())),
       partitionFunction_(
-          broadcast_ || numDestinations_ == 1
-              ? nullptr
-              : planNode->partitionFunctionSpec().create(
-                    numDestinations_,
-                    false)),
+          numDestinations_ == 1 ? nullptr
+                                : planNode->partitionFunctionSpec().create(
+                                      numDestinations_,
+                                      false)),
       replicateNullsAndAny_(planNode->isReplicateNullsAndAny()),
       buffer_(manager->buffer(ctx->task->taskId())),
       targetSizeInBytes_(manager->outputBatchSizeBytes(numDestinations_)),
@@ -95,7 +94,7 @@ void MaterializedPartitionedOutput::computePartitions(
     const RowVector& input,
     int32_t numRows) {
   partitions_.resize(numRows);
-  if (broadcast_ || numDestinations_ == 1) {
+  if (numDestinations_ == 1) {
     std::fill(partitions_.begin(), partitions_.end(), 0);
     return;
   }
@@ -344,13 +343,7 @@ void MaterializedPartitionedOutput::flushBatch() {
 
   std::vector<std::vector<int32_t>> partitionRows(numDestinations_);
   for (int32_t row = 0; row < rowCount_; ++row) {
-    if (broadcast_) {
-      for (auto& rows : partitionRows) {
-        rows.push_back(row);
-      }
-    } else {
-      partitionRows[rowPartitions_[row]].push_back(row);
-    }
+    partitionRows[rowPartitions_[row]].push_back(row);
   }
 
   for (int32_t partition = 0; partition < numDestinations_; ++partition) {
@@ -436,9 +429,9 @@ void MaterializedPartitionedOutput::finish() {
   ContinueFuture peerFuture;
   auto* driverContext = operatorCtx()->driverCtx();
   const auto isLast =
-      operatorCtx()->allPeersFinished(&peerFuture, peerPromises, peerOperators);
+      operatorCtx()->allPeersArrived(&peerFuture, peerPromises, peerOperators);
   if (isLast) {
-    // allPeersFinished returns true only for the last driver. That driver owns
+    // allPeersArrived returns true only for the last driver. That driver owns
     // the shared buffer's terminal snapshot and publishes it exactly once.
     isLastDriver_ = true;
     buffer_->noMoreData();

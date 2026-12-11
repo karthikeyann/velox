@@ -98,6 +98,11 @@ class SparkQueryRunnerToSqlPlanNodeVisitor
     VELOX_NYI();
   }
 
+  void visit(const core::ObserveNode&, core::PlanNodeVisitorContext&)
+      const override {
+    VELOX_NYI();
+  }
+
   void visit(const core::EnforceDistinctNode&, core::PlanNodeVisitorContext&)
       const override {
     VELOX_NYI();
@@ -144,6 +149,12 @@ class SparkQueryRunnerToSqlPlanNodeVisitor
 
   void visit(
       const core::SpatialJoinNode& node,
+      core::PlanNodeVisitorContext& ctx) const override {
+    VELOX_NYI();
+  }
+
+  void visit(
+      const core::VectorSearchJoinNode& node,
       core::PlanNodeVisitorContext& ctx) const override {
     VELOX_NYI();
   }
@@ -198,6 +209,21 @@ class SparkQueryRunnerToSqlPlanNodeVisitor
   }
 
   void visit(const core::MixedUnionNode&, core::PlanNodeVisitorContext&)
+      const override {
+    VELOX_NYI();
+  }
+
+  void visit(const core::FixedPointNode&, core::PlanNodeVisitorContext&)
+      const override {
+    VELOX_NYI();
+  }
+
+  void visit(const core::StateSourceNode&, core::PlanNodeVisitorContext&)
+      const override {
+    VELOX_NYI();
+  }
+
+  void visit(const core::StateHashJoinNode&, core::PlanNodeVisitorContext&)
       const override {
     VELOX_NYI();
   }

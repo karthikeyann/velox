@@ -73,8 +73,14 @@ void registerDatetimeFunctions(const std::string& prefix) {
       int64_t,
       Varchar,
       Varchar>({prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
-  registerFunction<UnixTimestampParseWithFormatFunction, int64_t, Timestamp>(
-      {prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+  registerFunction<
+      ParameterBinder<UnixTimestampFromTimestampFunction, Timestamp>,
+      int64_t,
+      Timestamp>({prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+  registerFunction<
+      ParameterBinder<UnixTimestampFromTimestampFunction, TimestampUtc>,
+      int64_t,
+      TimestampUtc>({prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
   registerFunction<UnixTimestampParseWithFormatFunction, int64_t, Date>(
       {prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
   registerFunction<FromUnixtimeFunction, Varchar, int64_t, Varchar>(
@@ -223,31 +229,31 @@ void registerDatetimeFunctions(const std::string& prefix) {
   registerFunction<
       TimestampDiffFunction,
       int64_t,
-      Varchar,
+      Constant<Varchar>,
       Timestamp,
       Timestamp>({prefix + "timestampdiff"});
   registerFunction<
       ParameterBinder<TimestampAddFunction, Timestamp>,
       Timestamp,
-      Varchar,
+      Constant<Varchar>,
       int32_t,
       Timestamp>({prefix + "timestampadd"});
   registerFunction<
       ParameterBinder<TimestampAddFunction, Timestamp>,
       Timestamp,
-      Varchar,
+      Constant<Varchar>,
       int64_t,
       Timestamp>({prefix + "timestampadd"});
   registerFunction<
       ParameterBinder<TimestampAddFunction, TimestampUtc>,
       TimestampUtc,
-      Varchar,
+      Constant<Varchar>,
       int32_t,
       TimestampUtc>({prefix + "timestampadd"});
   registerFunction<
       ParameterBinder<TimestampAddFunction, TimestampUtc>,
       TimestampUtc,
-      Varchar,
+      Constant<Varchar>,
       int64_t,
       TimestampUtc>({prefix + "timestampadd"});
   registerFunction<MonthsBetweenFunction, double, Timestamp, Timestamp, bool>(
