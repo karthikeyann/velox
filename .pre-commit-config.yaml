@@ -28,7 +28,11 @@ repos:
     hooks:
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
+        # identify tags *.nimble as Nim package files (text), but Velox's
+        # .nimble files are binary Nimble test data.
+        exclude_types: [nimble]
       - id: end-of-file-fixer
+        exclude_types: [nimble]
       - id: check-added-large-files
       - id: check-executables-have-shebangs
       - id: check-shebang-scripts-are-executable
@@ -70,10 +74,10 @@ repos:
         name: check-workflow-images
         description: >-
           Workflow container images must use the official Velox namespace
-          (ghcr.io/facebookincubator/...), not personal or test images.
+          (ghcr.io/velox-foundation/...), not personal or test images.
         language: pygrep
         files: ^\.github/workflows/.*\.yml$
-        entry: ^[ \t]*(?:container|image):[ \t]*["']?(?!\$\{\{)(?!ghcr\.io/facebookincubator/)\S
+        entry: ^[ \t]*(?:container|image):[ \t]*["']?(?!\$\{\{)(?!ghcr\.io/velox-foundation/)\S
 
       - id: license-header
         name: license-header

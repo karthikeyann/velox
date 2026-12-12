@@ -59,6 +59,11 @@ class CudfLocalPartition : public CudfOperatorBase {
   static bool shouldReplace(
       const std::shared_ptr<const core::LocalPartitionNode>& planNode);
 
+  /// Returns the input channels that a hash partition spec partitions by, or
+  /// none for any other spec.
+  static std::vector<column_index_t> hashPartitionKeyChannels(
+      const core::LocalPartitionNode& planNode);
+
  protected:
   void doAddInput(RowVectorPtr input) override;
 

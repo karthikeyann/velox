@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/stop_watch.h>
+
 #include "velox/common/base/Portability.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/ExchangeQueue.h"
@@ -239,8 +241,9 @@ class OutputBuffer {
       DataAvailableCallback notify,
       DataConsumerActiveCheckCallback activeCheck);
 
-  /// Continues any possibly waiting producers. Called when the producer task
-  /// has an error or cancellation.
+  /// Continues any possibly waiting producers and notifies any waiting
+  /// consumers with no data. Called when the producer task has an error or
+  /// cancellation.
   void terminate();
 
   std::string toString();
@@ -318,7 +321,7 @@ class OutputBuffer {
   /// data.
   const uint64_t maxSize_;
   // When 'bufferedBytes_' goes below 'continueSize_', blocked producers are
-  // resumed.
+  // resumed. At least 1, so an empty buffer resumes them.
   const uint64_t continueSize_;
   const std::unique_ptr<ArbitraryBuffer> arbitraryBuffer_;
 
@@ -360,9 +363,9 @@ class OutputBuffer {
   int numFinalAcknowledges_ = 0;
   tsan_atomic<bool> atEnd_{false};
 
-  // Time since last change in bufferedBytes_. Used to compute total time data
-  // is buffered. Ignored if bufferedBytes_ is zero.
-  uint64_t bufferStartMs_;
+  // Restarted at each change in bufferedBytes_. Used to compute total time
+  // data is buffered. Ignored if bufferedBytes_ is zero.
+  folly::stop_watch<std::chrono::milliseconds> bufferWatch_;
 
   // Total time data is buffered as bytes * time.
   double totalBufferedBytesMs_;

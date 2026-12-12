@@ -107,6 +107,19 @@ void CudfHiveConnectorTestBase::resetCudfHiveConnector(
       hiveConnector->connectorId(), hiveConnector);
 }
 
+std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx>
+CudfHiveConnectorTestBase::makeConnectorQueryCtx(
+    const facebook::velox::config::ConfigBase* sessionProperties) const {
+  return facebook::velox::connector::ConnectorQueryCtx::Builder()
+      .operatorPool(pool_.get())
+      .connectorPool(pool_.get())
+      .sessionProperties(sessionProperties)
+      .queryId("query.CudfHiveConnectorTestBase")
+      .taskId("task.CudfHiveConnectorTestBase")
+      .planNodeId("0")
+      .build();
+}
+
 std::vector<RowVectorPtr> CudfHiveConnectorTestBase::makeVectors(
     const RowTypePtr& rowType,
     int32_t numVectors,
@@ -294,6 +307,11 @@ CudfHiveConnectorTestBase::makeCudfHiveConnectorSplit(
       .fileFormat(facebook::velox::dwio::common::FileFormat::PARQUET)
       .infoColumn("$file_size", fmt::format("{}", fileSize))
       .infoColumn("$file_modified_time", fmt::format("{}", fileModifiedTime))
+      .fileProperties(
+          FileProperties{
+              .fileSize = fileSize,
+              .modificationTime = fileModifiedTime,
+          })
       .start(start)
       .length(length)
       .build();
