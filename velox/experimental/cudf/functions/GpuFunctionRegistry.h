@@ -76,7 +76,9 @@ struct GpuFunctionSignature {
 /// Registers `launch` under each alias, with Velox's collision policy: an entry
 /// with the same name and signature is replaced when `overwrite` is true and
 /// otherwise kept, returning false. Entries differing in signature coexist as
-/// overloads. GpuFunctionLookup.h reads the result.
+/// overloads. GpuFunctionLookup.h reads the result. Not thread-safe: as with
+/// the cuDF function registry, every registration has to finish before a query
+/// resolves a function.
 bool registerGpuKernel(
     const std::vector<std::string>& aliases,
     GpuFunctionSignature signature,
