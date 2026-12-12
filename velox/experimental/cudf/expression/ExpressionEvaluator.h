@@ -143,6 +143,15 @@ std::shared_ptr<CudfFunction> createCudfFunction(
 
 bool registerBuiltinFunctions(const std::string& prefix);
 
+/// Registers round() over TINYINT, SMALLINT, INTEGER and BIGINT under 'name',
+/// with and without a constant number of decimals. 'roundsToNegativeScale'
+/// gives the dialect's result for a negative number of decimals: true rounds to
+/// that many digits left of the point, as Spark does; false returns the input
+/// unchanged, as Presto does.
+void registerIntegralRoundFunction(
+    const std::string& name,
+    bool roundsToNegativeScale);
+
 void unregisterFunctions();
 
 /// Turns the GPU casts that follow Presto's rules on or off: the cast from

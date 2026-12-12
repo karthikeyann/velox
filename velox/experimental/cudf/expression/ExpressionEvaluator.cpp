@@ -1152,7 +1152,13 @@ class IsNotNullFunction : public CudfFunction {
 
 class RoundFunction : public CudfFunction {
  public:
-  RoundFunction(const core::TypedExprPtr& expr, memory::MemoryPool* pool) {
+  // 'roundsIntegralToNegativeScale' says what an integral input does with a
+  // negative number of decimals: Spark rounds it, Presto returns it unchanged.
+  RoundFunction(
+      const core::TypedExprPtr& expr,
+      memory::MemoryPool* pool,
+      bool roundsIntegralToNegativeScale)
+      : roundsIntegralToNegativeScale_(roundsIntegralToNegativeScale) {
     const auto argSize = expr->inputs().size();
     VELOX_CHECK(argSize >= 1 && argSize <= 2, "round expects 1 or 2 inputs");
     VELOX_CHECK(
@@ -1262,6 +1268,11 @@ __device__ void velox_round_double(
       return std::move(transformed->release().front());
     }
 
+    if (scale_ < 0 && cudf::is_integral_not_bool(inputCol.type()) &&
+        !roundsIntegralToNegativeScale_) {
+      return std::make_unique<cudf::column>(inputCol, stream, withTempMr(mr));
+    }
+
     return cudf::round_decimal(
         inputCol,
         scale_,
@@ -1271,6 +1282,7 @@ __device__ void velox_round_double(
   }
 
  private:
+  const bool roundsIntegralToNegativeScale_;
   int32_t scale_ = 0;
   std::unique_ptr<cudf::numeric_scalar<int32_t>> decimalsScalar_;
   std::unique_ptr<cudf::numeric_scalar<double>> factorScalar_;
@@ -2956,6 +2968,59 @@ std::shared_ptr<CudfFunction> createCudfFunction(
   return nullptr;
 }
 
+void registerIntegralRoundFunction(
+    const std::string& name,
+    bool roundsToNegativeScale) {
+  using exec::FunctionSignatureBuilder;
+
+  registerCudfFunction(
+      name,
+      [roundsToNegativeScale](
+          const std::string&,
+          const core::TypedExprPtr& expr,
+          memory::MemoryPool* pool,
+          const core::QueryConfig&) {
+        return std::make_shared<RoundFunction>(
+            expr, pool, roundsToNegativeScale);
+      },
+      {FunctionSignatureBuilder()
+           .returnType("tinyint")
+           .argumentType("tinyint")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("tinyint")
+           .argumentType("tinyint")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("smallint")
+           .argumentType("smallint")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("smallint")
+           .argumentType("smallint")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("integer")
+           .argumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("integer")
+           .argumentType("integer")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("bigint")
+           .argumentType("bigint")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("bigint")
+           .argumentType("bigint")
+           .constantArgumentType("integer")
+           .build()});
+}
+
 bool registerBuiltinFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
 
@@ -3056,13 +3121,16 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("T")
            .build()});
 
+  // The integral overloads are registered per dialect; see
+  // registerIntegralRoundFunction().
   registerCudfFunction(
       prefix + "round",
       [](const std::string&,
          const core::TypedExprPtr& expr,
          memory::MemoryPool* pool,
          const core::QueryConfig&) {
-        return std::make_shared<RoundFunction>(expr, pool);
+        return std::make_shared<RoundFunction>(
+            expr, pool, /*roundsIntegralToNegativeScale=*/false);
       },
       {FunctionSignatureBuilder()
            .integerVariable("p")
@@ -3075,42 +3143,6 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .integerVariable("s")
            .returnType("decimal(p,s)")
            .argumentType("decimal(p,s)")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("tinyint")
-           .argumentType("tinyint")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("tinyint")
-           .argumentType("tinyint")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("smallint")
-           .argumentType("smallint")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("smallint")
-           .argumentType("smallint")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("integer")
-           .argumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("integer")
-           .argumentType("integer")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("bigint")
-           .argumentType("bigint")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("bigint")
-           .argumentType("bigint")
            .constantArgumentType("integer")
            .build(),
        FunctionSignatureBuilder()
