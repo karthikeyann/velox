@@ -36,6 +36,36 @@ using namespace facebook::velox::functions;
 template <>
 struct GpuRunsWithoutInitialize<RoundFunction<GpuExec>> : std::true_type {};
 
+namespace {
+
+// The type sets of BitwiseFunctionsRegistration.cpp, whose helpers of the same
+// names are local to that file.
+template <template <class> typename Fn>
+void registerGpuBitwiseBinaryIntegral(const std::vector<std::string>& aliases) {
+  registerGpuFunction<Fn, int64_t, int8_t, int8_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int16_t, int16_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int32_t, int32_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int64_t, int64_t>(aliases);
+}
+
+template <template <class> typename Fn>
+void registerGpuBitwiseUnaryIntegral(const std::vector<std::string>& aliases) {
+  registerGpuFunction<Fn, int64_t, int8_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int16_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int32_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int64_t>(aliases);
+}
+
+template <template <class> typename Fn>
+void registerGpuShift(const std::vector<std::string>& aliases) {
+  registerGpuFunction<Fn, int8_t, int8_t, int32_t>(aliases);
+  registerGpuFunction<Fn, int16_t, int16_t, int32_t>(aliases);
+  registerGpuFunction<Fn, int32_t, int32_t, int32_t>(aliases);
+  registerGpuFunction<Fn, int64_t, int64_t, int32_t>(aliases);
+}
+
+} // namespace
+
 void registerPrestoGpuFunctions(const std::string& prefix) {
   // --- Arithmetic ---------------------------------------------------------
   // Type sets follow MathematicalOperatorsRegistration.cpp and
@@ -114,18 +144,19 @@ void registerPrestoGpuFunctions(const std::string& prefix) {
       {prefix + "between"});
 
   // --- Bitwise ------------------------------------------------------------
-  registerGpuFunction<BitwiseAndFunction, int64_t, int64_t, int64_t>(
+  // Type sets follow BitwiseFunctionsRegistration.cpp. TODO: register
+  // bit_count and the bigint-only shifts (bitwise_arithmetic_shift_right,
+  // bitwise_logical_shift_right, bitwise_shift_left).
+  registerGpuBitwiseBinaryIntegral<BitwiseAndFunction>(
       {prefix + "bitwise_and"});
-  registerGpuFunction<BitwiseOrFunction, int64_t, int64_t, int64_t>(
-      {prefix + "bitwise_or"});
-  registerGpuFunction<BitwiseXorFunction, int64_t, int64_t, int64_t>(
+  registerGpuBitwiseBinaryIntegral<BitwiseOrFunction>({prefix + "bitwise_or"});
+  registerGpuBitwiseBinaryIntegral<BitwiseXorFunction>(
       {prefix + "bitwise_xor"});
-  registerGpuFunction<BitwiseNotFunction, int64_t, int64_t>(
-      {prefix + "bitwise_not"});
-  registerGpuFunction<BitwiseLeftShiftFunction, int64_t, int64_t, int32_t>(
-      {prefix + "bitwise_left_shift"});
-  registerGpuFunction<BitwiseRightShiftFunction, int64_t, int64_t, int32_t>(
-      {prefix + "bitwise_right_shift"});
+  registerGpuBitwiseUnaryIntegral<BitwiseNotFunction>({prefix + "bitwise_not"});
+  registerGpuShift<BitwiseLeftShiftFunction>({prefix + "bitwise_left_shift"});
+  registerGpuShift<BitwiseRightShiftFunction>({prefix + "bitwise_right_shift"});
+  // The narrower overloads call detail::preserveSign, which is not compiled for
+  // the device. TODO: register them once it is.
   registerGpuFunction<
       BitwiseRightShiftArithmeticFunction,
       int64_t,

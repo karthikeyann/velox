@@ -876,6 +876,30 @@ TEST_F(CudfFilterProjectTest, gpuSfiOverLength) {
   AssertQueryBuilder(plan).assertResults(expected);
 }
 
+// The bitwise functions take every integral type, as on the CPU: a narrow
+// argument is not widened to BIGINT first, and a shift keeps its type.
+TEST_F(CudfFilterProjectTest, bitwiseOverNarrowIntegers) {
+  auto data = makeRowVector(
+      {makeFlatVector<int8_t>({-1, 12, 127}),
+       makeFlatVector<int8_t>({10, -7, 1}),
+       makeFlatVector<int16_t>({1, -2, 16'384})});
+  parse::ParseOptions options;
+  options.parseIntegerAsBigint = false;
+  auto plan = PlanBuilder()
+                  .setParseOptions(options)
+                  .values({data})
+                  .project(
+                      {"bitwise_and(c0, c1)",
+                       "bitwise_not(c0)",
+                       "bitwise_left_shift(c2, 1)"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeFlatVector<int64_t>({10, 8, 1}),
+       makeFlatVector<int64_t>({0, -13, -128}),
+       makeFlatVector<int16_t>({2, -4, -32'768})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 TEST_F(CudfFilterProjectTest, yearFunction) {
   // Update row type to use TIMESTAMP directly
   auto rowType =
