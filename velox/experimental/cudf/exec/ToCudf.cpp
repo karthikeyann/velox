@@ -603,6 +603,10 @@ void CudfConfig::initialize(
     astExpressionPriority =
         folly::to<int32_t>(config[kCudfAstExpressionPriority]);
   }
+  if (config.find(kCudfJitExpressionPriority) != config.end()) {
+    jitExpressionPriority =
+        folly::to<int32_t>(config[kCudfJitExpressionPriority]);
+  }
   if (config.find(kCudfAllowCpuFallback) != config.end()) {
     allowCpuFallback = folly::to<bool>(config[kCudfAllowCpuFallback]);
   }
