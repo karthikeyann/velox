@@ -18,11 +18,10 @@
 // velox/functions/prestosql/registration/*.cpp registers them on the CPU.
 // Compiled with the gpu_shadows/ include path ahead of the Velox source root.
 
+#include "velox/experimental/cudf/functions/GpuLogicalFunctions.cuh"
 #include "velox/experimental/cudf/functions/GpuRegistrationHelpers.cuh"
 
 // Bitwise.h calls bits::countBits without including BitUtil.h.
-#include "velox/experimental/cudf/functions/GpuLogicalFunctions.cuh"
-
 #include "velox/common/base/BitUtil.h"
 #include "velox/functions/prestosql/Arithmetic.h"
 #include "velox/functions/prestosql/Bitwise.h"
