@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <mutex>
 #include <unordered_set>
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
@@ -28,11 +27,6 @@ using Registry = std::unordered_map<std::string, std::vector<GpuFunctionEntry>>;
 
 Registry& registry() {
   static Registry instance;
-  return instance;
-}
-
-std::mutex& registryMutex() {
-  static std::mutex instance;
   return instance;
 }
 
@@ -78,8 +72,6 @@ bool registerGpuKernel(
     bool overwrite) {
   auto veloxSignature = toVeloxSignature(signature);
 
-  std::lock_guard<std::mutex> guard(registryMutex());
-
   bool registeredAll = true;
   for (const auto& alias : aliases) {
     auto& entries = registry()[sanitizeName(alias)];
@@ -111,7 +103,6 @@ gpuFunctionRegistry() {
 }
 
 void clearGpuFunctionRegistry() {
-  std::lock_guard<std::mutex> guard(registryMutex());
   registry().clear();
 }
 

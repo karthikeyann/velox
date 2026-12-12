@@ -39,7 +39,7 @@ struct GpuFunctionEntry {
 const std::unordered_map<std::string, std::vector<GpuFunctionEntry>>&
 gpuFunctionRegistry();
 
-/// Drops all registrations.
+/// Drops all registrations. Not thread-safe; see registerGpuKernel().
 void clearGpuFunctionRegistry();
 
 } // namespace facebook::velox::cudf_velox::gpu_sfi
