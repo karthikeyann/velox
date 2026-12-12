@@ -610,6 +610,10 @@ void CudfConfig::initialize(
     astExpressionPriority =
         folly::to<int32_t>(config[kCudfAstExpressionPriority]);
   }
+  if (config.find(kCudfJitExpressionPriority) != config.end()) {
+    jitExpressionPriority =
+        folly::to<int32_t>(config[kCudfJitExpressionPriority]);
+  }
   if (config.find(kCudfGpuSfiExpressionEnabled) != config.end()) {
     gpuSfiExpressionEnabled =
         folly::to<bool>(config[kCudfGpuSfiExpressionEnabled]);
