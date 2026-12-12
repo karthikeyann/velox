@@ -254,6 +254,44 @@ TEST(GpuFunctionSemanticsTest, launchReadsArgumentsBeforeReturning) {
   EXPECT_THAT(got, testing::ElementsAre(-1.5, 2.25, -0.5, -8.0));
 }
 
+// launch() writes the function's result type into a column of the type it is
+// given, so a column with another element size is rejected rather than
+// written out of bounds.
+TEST(GpuFunctionSemanticsTest, launchRejectsAnOutputColumnOfAnotherSize) {
+  using Holder =
+      GpuUDFHolder<functions::NegateFunction<GpuExec>, double, double>;
+  using Adapter = GpuSimpleFunctionAdapter<Holder, double, double>;
+
+  const std::vector<double> values{1.5, -2.25};
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  auto input = cudf::detail::make_device_uvector(values, stream, mr);
+  const std::vector<GpuArgView> arguments{
+      GpuArgView{input.data(), nullptr, 0, /*isConstant=*/false}};
+
+  EXPECT_THAT(
+      [&] {
+        Adapter::launch(
+            arguments,
+            static_cast<cudf::size_type>(values.size()),
+            cudf::data_type{cudf::type_id::INT32},
+            stream,
+            mr);
+      },
+      testing::ThrowsMessage<cudf::logic_error>(testing::HasSubstr(
+          "Output column element size must match the function's result "
+          "type")));
+}
+
+// A kernel would read a TIMESTAMP column as 16-byte GpuTimestamps, so
+// registration refuses the type until a conversion exists.
+TEST(GpuFunctionSemanticsTest, timestampDoesNotMatchItsColumnLayout) {
+  static_assert(!detail::matchesColumnLayout<Timestamp>::value);
+  static_assert(!detail::matchesColumnLayout<Variadic<Timestamp>>::value);
+  static_assert(detail::matchesColumnLayout<int64_t>::value);
+  static_assert(detail::matchesColumnLayout<Date>::value);
+}
+
 // Declares no initialize().
 struct WithoutInitialize {
   void call(double& result, double input) {

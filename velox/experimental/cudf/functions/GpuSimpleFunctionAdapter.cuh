@@ -29,7 +29,9 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -67,6 +69,17 @@ struct isVariadicArg : std::false_type {};
 
 template <typename T>
 struct isVariadicArg<Variadic<T>> : std::true_type {};
+
+// True when a kernel reads and writes the type's values in the layout of the
+// cuDF column that holds them. A TIMESTAMP is 16 bytes on the device
+// (GpuTimestamp) but one 64-bit integer in a cuDF column, and nothing converts
+// between the two yet.
+template <typename T>
+struct matchesColumnLayout : std::bool_constant<!std::is_same_v<T, Timestamp>> {
+};
+
+template <typename T>
+struct matchesColumnLayout<Variadic<T>> : matchesColumnLayout<T> {};
 
 /// How one declared type appears in a signature, like Velox's TypeAnalysis. A
 /// parameterised type such as ShortDecimal<P, S> spells out its parameters and
@@ -403,6 +416,11 @@ struct GpuSimpleFunctionAdapter {
       cudf::data_type outputType,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) {
+    // The kernel writes TOut into a column of outputType, so a mismatch would
+    // write out of bounds.
+    CUDF_EXPECTS(
+        cudf::size_of(outputType) == sizeof(TOut),
+        "Output column element size must match the function's result type");
     auto out = cudf::make_fixed_width_column(
         outputType, numRows, cudf::mask_state::UNALLOCATED, stream, mr);
     if (numRows == 0) {
@@ -468,6 +486,13 @@ bool registerGpuFunction(
       "Function declares initialize(), which GPU SFI does not run, so call() "
       "would see a default-constructed instance. Specialize "
       "GpuRunsWithoutInitialize for it only if call() is correct on one.");
+
+  static_assert(
+      detail::matchesColumnLayout<TReturn>::value &&
+          (detail::matchesColumnLayout<TArgs>::value && ...),
+      "TIMESTAMP arguments and results are not supported yet: a kernel sees a "
+      "16-byte GpuTimestamp, while a cuDF timestamp column holds one 64-bit "
+      "integer per row.");
 
   return registerGpuKernel(
       aliases, Holder::signature(), &Adapter::launch, overwrite);
