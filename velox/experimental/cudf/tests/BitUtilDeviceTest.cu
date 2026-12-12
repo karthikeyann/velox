@@ -15,10 +15,9 @@
  */
 
 // Runs bits::countBits and bits::forEachWord on the GPU and checks them against
-// the host. They have to run: a device call that nvcc cannot lower, such as
-// std::popcount of a 64-bit word, can compile without a diagnostic and still
-// return a wrong result. Built against gpu_shadows/, since the real
-// Exceptions.h reaches folly code nvcc rejects.
+// the host. A device miscompile builds cleanly, so it shows only at run time.
+// Built against gpu_shadows/, since the real Exceptions.h reaches folly code
+// nvcc rejects.
 
 #include "velox/experimental/cudf/tests/MapOnDevice.h"
 
