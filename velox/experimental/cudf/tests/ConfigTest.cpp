@@ -39,6 +39,8 @@ TEST(ConfigTest, cudfConfig) {
       {CudfConfig::kCudfStreamingGroupbyEnabled, "true"},
       {CudfConfig::kCudfStreamingGroupbyCapacityMultiplier, "3.5"},
       {CudfConfig::kCudfAllowCpuFallback, "false"},
+      {CudfConfig::kCudfJitExpressionEnabled, "false"},
+      {CudfConfig::kCudfJitExpressionPriority, "42"},
       {CudfConfig::kCudfGpuSfiExpressionEnabled, "false"},
       {CudfConfig::kCudfGpuSfiExpressionPriority, "120"},
       {CudfConfig::kCudfBatchSizeMinThreshold, "123456"},
@@ -56,6 +58,8 @@ TEST(ConfigTest, cudfConfig) {
   ASSERT_EQ(config.streamingGroupbyEnabled, true);
   ASSERT_EQ(config.streamingGroupbyCapacityMultiplier, 3.5);
   ASSERT_EQ(config.allowCpuFallback, false);
+  ASSERT_EQ(config.jitExpressionEnabled, false);
+  ASSERT_EQ(config.jitExpressionPriority, 42);
   ASSERT_EQ(config.gpuSfiExpressionEnabled, false);
   ASSERT_EQ(config.gpuSfiExpressionPriority, 120);
   ASSERT_EQ(config.batchSizeMinThreshold, 123'456);
