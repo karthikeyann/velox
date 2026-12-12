@@ -42,7 +42,10 @@
 
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -873,6 +876,90 @@ TEST_F(CudfFilterProjectTest, gpuSfiOverLength) {
                   .planNode();
   auto expected = makeRowVector(
       {makeNullableFlatVector<int64_t>({-1, -2, -4, std::nullopt, -13})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// and, or, not and is_null follow Kleene logic through the GPU SFI kernel:
+// variadic slots read real null masks, and a result is non-null whenever one
+// input decides it, such as false AND null. Every other evaluator is demoted,
+// since AST otherwise claims these calls.
+TEST_F(CudfFilterProjectTest, gpuSfiKleeneLogic) {
+  auto& registry = cudf_velox::getCudfExpressionEvaluatorRegistry();
+  std::unordered_map<std::string, int> priorities;
+  for (auto& [name, entry] : registry) {
+    priorities[name] = entry.priority;
+    if (name != cudf_velox::kGpuSfiEvaluatorName) {
+      entry.priority = 0;
+    }
+  }
+  SCOPE_EXIT {
+    for (const auto& [name, priority] : priorities) {
+      registry.at(name).priority = priority;
+    }
+  };
+
+  // All 27 combinations of null, false and true over three columns.
+  const std::vector<std::optional<bool>> values{std::nullopt, false, true};
+  std::vector<std::optional<bool>> a;
+  std::vector<std::optional<bool>> b;
+  std::vector<std::optional<bool>> c;
+  for (const auto& x : values) {
+    for (const auto& y : values) {
+      for (const auto& z : values) {
+        a.push_back(x);
+        b.push_back(y);
+        c.push_back(z);
+      }
+    }
+  }
+
+  // Kleene conjunction and disjunction, from the definition.
+  auto kleeneAnd = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == false || right == false) {
+      return std::optional<bool>{false};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{true};
+  };
+  auto kleeneOr = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == true || right == true) {
+      return std::optional<bool>{true};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{false};
+  };
+
+  std::vector<std::optional<bool>> conjunction;
+  std::vector<std::optional<bool>> disjunction;
+  std::vector<std::optional<bool>> negation;
+  std::vector<bool> isNull;
+  for (size_t i = 0; i < a.size(); ++i) {
+    conjunction.push_back(kleeneAnd(kleeneAnd(a[i], b[i]), c[i]));
+    disjunction.push_back(kleeneOr(kleeneOr(a[i], b[i]), c[i]));
+    negation.push_back(
+        a[i].has_value() ? std::optional<bool>{!*a[i]} : std::nullopt);
+    isNull.push_back(!a[i].has_value());
+  }
+
+  auto data = makeRowVector(
+      {makeNullableFlatVector<bool>(a),
+       makeNullableFlatVector<bool>(b),
+       makeNullableFlatVector<bool>(c)});
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .project(
+              {"c0 AND c1 AND c2", "c0 OR c1 OR c2", "NOT c0", "c0 IS NULL"})
+          .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<bool>(conjunction),
+       makeNullableFlatVector<bool>(disjunction),
+       makeNullableFlatVector<bool>(negation),
+       makeFlatVector<bool>(isNull)});
   AssertQueryBuilder(plan).assertResults(expected);
 }
 
