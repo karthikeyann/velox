@@ -540,6 +540,11 @@ void registerPrestoFunctions(const std::string& prefix) {
         return prestosql::ToUnixtimeFunction::canEvaluate(expr);
       });
 
+  // Presto returns an integral value unchanged for a negative number of
+  // decimals.
+  registerIntegralRoundFunction(
+      prefix + "round", /*roundsToNegativeScale=*/false);
+
   gpu_sfi::registerPrestoGpuFunctions(prefix);
 }
 

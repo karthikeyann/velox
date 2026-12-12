@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -2034,13 +2035,23 @@ TEST_F(CudfFilterProjectTest, round) {
              .planNode();
   AssertQueryBuilder(plan).assertResults(data);
 
-  // Velox's round returns an integral argument unchanged for negative digits,
-  // and GPU SFI runs Velox's own body.
+  // Presto's round returns an integral argument unchanged for negative
+  // digits. GPU SFI runs Velox's own body; the function tier, which runs when
+  // GPU SFI is outranked, has to agree.
   plan = PlanBuilder()
              .setParseOptions(options)
              .values({data})
              .project({"round(c0, -3) as c1"})
              .planNode();
+  AssertQueryBuilder(plan).assertResults(data);
+
+  auto& gpuSfi = cudf_velox::getCudfExpressionEvaluatorRegistry().at(
+      cudf_velox::kGpuSfiEvaluatorName);
+  const auto gpuSfiPriority = gpuSfi.priority;
+  SCOPE_EXIT {
+    gpuSfi.priority = gpuSfiPriority;
+  };
+  gpuSfi.priority = 0;
   AssertQueryBuilder(plan).assertResults(data);
 }
 

@@ -153,6 +153,10 @@ void registerSparkFunctions(const std::string& prefix) {
         return DateTruncFunction::canEvaluate(expr);
       });
 
+  // Spark rounds an integral value to a negative number of decimals.
+  registerIntegralRoundFunction(
+      prefix + "round", /*roundsToNegativeScale=*/true);
+
   registerSparkArrayAccessFunctions(prefix);
   gpu_sfi::registerSparkGpuFunctions(prefix);
 }
