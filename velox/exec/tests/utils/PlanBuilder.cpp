@@ -74,6 +74,7 @@ std::shared_ptr<HiveBucketProperty> buildHiveBucketProperty(
 PlanBuilder PlanBuilder::newPlan() const {
   PlanBuilder builder(planNodeIdGenerator_, pool_);
   builder.options_ = options_;
+  builder.shuffleOptions_ = shuffleOptions_;
   builder.filtersAsNode_ = filtersAsNode_;
   return builder;
 }
@@ -504,14 +505,13 @@ PlanBuilder& PlanBuilder::traceScan(
 
 PlanBuilder& PlanBuilder::exchange(
     const RowTypePtr& outputType,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NULL(planNode_, "Exchange must be the source node");
   planNode_ = std::make_shared<core::ExchangeNode>(
       nextPlanNodeId(),
       outputType,
-      std::move(serdeKind),
-      std::move(transportKind));
+      shuffleOptions.has_value() ? std::move(*shuffleOptions)
+                                 : shuffleOptions_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
@@ -548,8 +548,7 @@ parseOrderByClauses(
 PlanBuilder& PlanBuilder::mergeExchange(
     const RowTypePtr& outputType,
     const std::vector<std::string>& keys,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NULL(planNode_, "MergeExchange must be the source node");
   auto [sortingKeys, sortingOrders] =
       parseOrderByClauses(keys, outputType, pool_);
@@ -559,8 +558,8 @@ PlanBuilder& PlanBuilder::mergeExchange(
       outputType,
       sortingKeys,
       sortingOrders,
-      std::move(serdeKind),
-      std::move(transportKind));
+      shuffleOptions.has_value() ? std::move(*shuffleOptions)
+                                 : shuffleOptions_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
@@ -881,20 +880,15 @@ PlanBuilder& PlanBuilder::tableWriteMerge(
   return *this;
 }
 
-core::PlanNodePtr PlanBuilder::createIntermediateOrFinalAggregation(
+std::vector<core::AggregationNode::Aggregate>
+PlanBuilder::createIntermediateOrFinalAggregates(
     core::AggregationNode::Step step,
-    const core::AggregationNode* partialAggNode) {
-  // Create intermediate or final aggregation using same grouping keys and same
-  // aggregate function names.
-  const auto& partialAggregates = partialAggNode->aggregates();
-  const auto& groupingKeys = partialAggNode->groupingKeys();
-
-  auto numAggregates = partialAggregates.size();
-  auto numGroupingKeys = groupingKeys.size();
-
+    const std::vector<core::AggregationNode::Aggregate>& partialAggregates,
+    size_t numGroupingKeys) {
+  // Create intermediate or final aggregates with the same function names.
   std::vector<core::AggregationNode::Aggregate> aggregates;
-  aggregates.reserve(numAggregates);
-  for (auto i = 0; i < numAggregates; i++) {
+  aggregates.reserve(partialAggregates.size());
+  for (auto i = 0; i < partialAggregates.size(); i++) {
     // Resolve final or intermediate aggregation result type using raw input
     // types for the partial aggregation.
     auto name = partialAggregates[i].call->name();
@@ -920,14 +914,23 @@ core::PlanNodePtr PlanBuilder::createIntermediateOrFinalAggregation(
         std::make_shared<core::CallTypedExpr>(type, std::move(inputs), name);
     aggregates.emplace_back(aggregate);
   }
+  return aggregates;
+}
 
+core::PlanNodePtr PlanBuilder::createIntermediateOrFinalAggregation(
+    core::AggregationNode::Step step,
+    const core::AggregationNode* partialAggNode) {
+  // Create intermediate or final aggregation using same grouping keys and same
+  // aggregate function names.
+  const auto& groupingKeys = partialAggNode->groupingKeys();
   auto aggregationNode = std::make_shared<core::AggregationNode>(
       nextPlanNodeId(),
       step,
       groupingKeys,
       partialAggNode->preGroupedKeys(),
       partialAggNode->aggregateNames(),
-      aggregates,
+      createIntermediateOrFinalAggregates(
+          step, partialAggNode->aggregates(), groupingKeys.size()),
       partialAggNode->ignoreNullKeys(),
       partialAggNode->noGroupsSpanBatches(),
       planNode_);
@@ -985,6 +988,22 @@ PlanBuilder& PlanBuilder::finalAggregation() {
   auto step = core::AggregationNode::Step::kFinal;
 
   planNode_ = createIntermediateOrFinalAggregation(step, aggNode);
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::finalAggregation(const core::ObserveNode& observe) {
+  const auto step = core::AggregationNode::Step::kFinal;
+  planNode_ = std::make_shared<core::AggregationNode>(
+      nextPlanNodeId(),
+      step,
+      /*groupingKeys=*/std::vector<core::FieldAccessTypedExprPtr>{},
+      /*preGroupedKeys=*/std::vector<core::FieldAccessTypedExprPtr>{},
+      observe.aggregateNames(),
+      createIntermediateOrFinalAggregates(
+          step, observe.aggregates(), /*numGroupingKeys=*/0),
+      /*ignoreNullKeys=*/false,
+      /*noGroupsSpanBatches=*/false,
+      planNode_);
   return *this;
 }
 
@@ -1449,11 +1468,12 @@ PlanBuilder& PlanBuilder::fixedPoint(
 
 PlanBuilder& PlanBuilder::stateSource(
     const std::string& stateName,
+    std::vector<std::string> stateColumns,
     const RowTypePtr& outputType,
     bool delta) {
   VELOX_CHECK_NULL(planNode_, "StateSource must be the source node");
   planNode_ = std::make_shared<core::StateSourceNode>(
-      nextPlanNodeId(), stateName, outputType, delta);
+      nextPlanNodeId(), stateName, std::move(stateColumns), delta, outputType);
   return *this;
 }
 
@@ -1757,15 +1777,9 @@ PlanBuilder& PlanBuilder::partitionedOutput(
     const std::vector<std::string>& keys,
     int numPartitions,
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   return partitionedOutput(
-      keys,
-      numPartitions,
-      false,
-      outputLayout,
-      std::move(serdeKind),
-      std::move(transportKind));
+      keys, numPartitions, false, outputLayout, std::move(shuffleOptions));
 }
 
 PlanBuilder& PlanBuilder::partitionedOutput(
@@ -1773,8 +1787,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
     int numPartitions,
     bool replicateNullsAndAny,
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
 
@@ -1785,8 +1798,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
       replicateNullsAndAny,
       createPartitionFunctionSpec(planNode_->outputType(), keyExprs, pool_),
       outputLayout,
-      std::move(serdeKind),
-      std::move(transportKind));
+      std::move(shuffleOptions));
 }
 
 PlanBuilder& PlanBuilder::partitionedOutput(
@@ -1795,13 +1807,13 @@ PlanBuilder& PlanBuilder::partitionedOutput(
     bool replicateNullsAndAny,
     core::PartitionFunctionSpecPtr partitionFunctionSpec,
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
   auto outputType = outputLayout.empty()
       ? planNode_->outputType()
       : extract(planNode_->outputType(), outputLayout);
+  const auto shuffle = shuffleOptions.value_or(shuffleOptions_);
   planNode_ = std::make_shared<core::PartitionedOutputNode>(
       nextPlanNodeId(),
       core::PartitionedOutputNode::Kind::kPartitioned,
@@ -1810,8 +1822,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
       replicateNullsAndAny,
       std::move(partitionFunctionSpec),
       outputType,
-      std::move(serdeKind),
-      std::move(transportKind),
+      shuffle,
       planNode_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
@@ -1819,39 +1830,30 @@ PlanBuilder& PlanBuilder::partitionedOutput(
 
 PlanBuilder& PlanBuilder::partitionedOutputBroadcast(
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
   auto outputType = outputLayout.empty()
       ? planNode_->outputType()
       : extract(planNode_->outputType(), outputLayout);
+  const auto shuffle = shuffleOptions.value_or(shuffleOptions_);
   planNode_ = core::PartitionedOutputNode::broadcast(
-      nextPlanNodeId(),
-      1,
-      outputType,
-      std::move(serdeKind),
-      std::move(transportKind),
-      planNode_);
+      nextPlanNodeId(), 1, outputType, shuffle, planNode_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
 
 PlanBuilder& PlanBuilder::partitionedOutputArbitrary(
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
   auto outputType = outputLayout.empty()
       ? planNode_->outputType()
       : extract(planNode_->outputType(), outputLayout);
+  const auto shuffle = shuffleOptions.value_or(shuffleOptions_);
   planNode_ = core::PartitionedOutputNode::arbitrary(
-      nextPlanNodeId(),
-      outputType,
-      std::move(serdeKind),
-      std::move(transportKind),
-      planNode_);
+      nextPlanNodeId(), outputType, shuffle, planNode_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
@@ -3149,6 +3151,30 @@ PlanBuilder& PlanBuilder::markSorted(
                   .sortingOrders(sortingOrders)
                   .source(planNode_)
                   .build();
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::observe(
+    const std::vector<std::string>& aggregates,
+    const std::vector<std::string>& outputColumns) {
+  VELOX_CHECK_NOT_NULL(planNode_, "Observe cannot be the source node");
+  auto aggregatesAndNames = createAggregateExpressionsAndNames(
+      aggregates, /*masks=*/{}, core::AggregationNode::Step::kPartial);
+  auto outputType = planNode_->outputType();
+  if (!outputColumns.empty()) {
+    std::vector<TypePtr> types;
+    types.reserve(outputColumns.size());
+    for (const auto& name : outputColumns) {
+      types.push_back(outputType->findChild(name));
+    }
+    outputType = ROW(std::vector<std::string>(outputColumns), std::move(types));
+  }
+  planNode_ = std::make_shared<core::ObserveNode>(
+      nextPlanNodeId(),
+      std::move(aggregatesAndNames.names),
+      std::move(aggregatesAndNames.aggregates),
+      std::move(outputType),
+      planNode_);
   return *this;
 }
 

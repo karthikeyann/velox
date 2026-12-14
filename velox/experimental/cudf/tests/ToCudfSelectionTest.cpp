@@ -238,6 +238,36 @@ TEST_F(ToCudfSelectionTest, timeToVarcharCastFallsBack) {
   EXPECT_EQ(task->taskStats().operatorStats().count("CudfFromVelox"), 0);
 }
 
+TEST_F(ToCudfSelectionTest, outputTypesReasonWithoutFallback) {
+  auto input = makeRowVector({"k"}, {makeFlatVector<int64_t>({1, 2})});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .project({"map(array[k], array[k]) AS m"})
+                  .planNode();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .config("cudf.enabled", true)
+          .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, false)
+          .copyResults(pool()),
+      "Replacement with cuDF operator failed: output types are not convertible to cuDF");
+}
+
+TEST_F(ToCudfSelectionTest, inputTypesReasonWithoutFallback) {
+  auto input = makeRowVector(
+      {"k", "m"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeMapVector<int64_t, int64_t>({{{10, 100}}, {{20, 200}}})});
+  auto plan = PlanBuilder().values({input}).project({"k"}).planNode();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .config("cudf.enabled", true)
+          .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, false)
+          .copyResults(pool()),
+      "Replacement with cuDF operator failed: input types are not convertible to cuDF");
+}
+
 TEST_F(ToCudfSelectionTest, fallbackDoesNotInsertGpuConversion) {
   auto input = makeRowVector(
       {"k", "m"},
@@ -266,6 +296,48 @@ TEST_F(ToCudfSelectionTest, fallbackDoesNotInsertGpuConversion) {
   EXPECT_EQ(stats.count("OrderBy"), 1);
   EXPECT_EQ(stats.count("CudfFromVelox"), 0);
   EXPECT_EQ(stats.count("CudfOrderBy"), 0);
+}
+
+TEST_F(ToCudfSelectionTest, rowNumberRunsOnGpu) {
+  auto input = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int64_t>({1, 1, 2, 1}),
+       makeFlatVector<int64_t>({10, 20, 30, 40})});
+
+  auto assertRowNumber = [&](const core::PlanNodePtr& plan,
+                             const RowVectorPtr& expected,
+                             bool onGpu) {
+    auto task = AssertQueryBuilder(plan)
+                    .config("cudf.enabled", true)
+                    .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
+                    .assertResults(expected);
+    const auto stats = task->taskStats().operatorStats();
+    EXPECT_EQ(stats.count("CudfRowNumber"), onGpu ? 1 : 0);
+    EXPECT_EQ(stats.count("RowNumber"), onGpu ? 0 : 1);
+  };
+
+  // No limit.
+  assertRowNumber(
+      PlanBuilder().values({input}).rowNumber({"p"}).planNode(),
+      makeRowVector(
+          {"p", "v", "row_number"},
+          {makeFlatVector<int64_t>({1, 1, 2, 1}),
+           makeFlatVector<int64_t>({10, 20, 30, 40}),
+           makeFlatVector<int64_t>({1, 2, 1, 3})}),
+      true);
+
+  // A TIMESTAMP WITH TIME ZONE key compares by its UTC value only, which
+  // cuDF does not, so it stays on the CPU.
+  auto zoned = makeRowVector(
+      {"tz"},
+      {makeFlatVector<int64_t>(
+          {pack(0, 0), pack(0, 1)}, TIMESTAMP_WITH_TIME_ZONE())});
+  assertRowNumber(
+      PlanBuilder().values({zoned}).rowNumber({"tz"}).planNode(),
+      makeRowVector(
+          {"tz", "row_number"},
+          {zoned->childAt(0), makeFlatVector<int64_t>({1, 2})}),
+      false);
 }
 
 TEST_F(ToCudfSelectionTest, unsupportedTypeBeforeLocalBoundary) {

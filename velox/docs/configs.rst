@@ -122,6 +122,7 @@ Generic Configuration
      - integer
      - 32MB
      - Used for backpressure to block local exchange producers when the local exchange buffer reaches or exceeds this size.
+       Must be at least 1.
    * - max_local_exchange_partition_count
      - integer
      - 2^32 - 1
@@ -134,7 +135,7 @@ Generic Configuration
      - 32MB
      - Size of buffer in the exchange client that holds data fetched from other nodes before it is processed.
        A larger buffer can increase network throughput for larger clusters and thus decrease query processing time
-       at the expense of reducing the amount of memory available for other usage.
+       at the expense of reducing the amount of memory available for other usage. Must be at least 1.
    * - min_exchange_output_batch_bytes
      - integer
      - 2MB
@@ -185,6 +186,7 @@ Generic Configuration
      - The maximum size in bytes for the task's buffered output.
        The producer Drivers are blocked when the buffered size exceeds this.
        The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+       Must be at least 1.
    * - min_table_rows_for_parallel_join_build
      - integer
      - 1000
@@ -1627,6 +1629,16 @@ Spark-specific Configuration
        (via an intermediate string) for values that cannot be represented exactly by floating
        point arithmetic, aligning the result with Spark. Disabled by default due to the
        significant performance regression; users sensitive to precision loss can enable it.
+   * - spark.legacy_disable_map_key_normalization
+     - bool
+     - false
+     - If false, top-level ``REAL`` and ``DOUBLE`` map keys created by Spark map-building functions, including ``map``,
+       ``map_from_arrays``, ``map_from_entries``, and ``transform_keys``, are normalized before deduplication.
+       Specifically, ``-0.0`` is normalized to ``0.0``, and all NaN values are normalized to the canonical NaN.
+       ``map_from_entries`` always returns the normalized keys, and the other functions return them only for a map
+       that has a repeated key. If true, ``-0.0`` and ``0.0`` are distinct keys, and all NaN values are still one key.
+       The flag corresponds to Spark's ``spark.sql.legacy.disableMapKeyNormalization``. ``map_concat`` is not
+       covered: it uses the shared Presto implementation.
 
 Tracing
 --------
@@ -1798,7 +1810,7 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - parquet.reader.timestamp_type
      - string
      - TIMESTAMP_MILLISECONDS
-     - Timestamp type used to cast all timestamp columns (e.g. TIMESTAMP_DAYS, TIMESTAMP_SECONDS, TIMESTAMP_MILLISECONDS, TIMESTAMP_MICROSECONDS, TIMESTAMP_NANOSECONDS). Maps to ``set_timestamp_type`` in `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_.
+     - Output type for TIMESTAMP columns, as a ``cudf::type_id`` integer: 13 (TIMESTAMP_SECONDS), 14 (TIMESTAMP_MILLISECONDS), 15 (TIMESTAMP_MICROSECONDS) or 16 (TIMESTAMP_NANOSECONDS). 12 (TIMESTAMP_DAYS) is not supported as a TIMESTAMP reader unit; SQL DATE columns are unaffected. TIMESTAMP range filters pushed into the scan compare values at each column's file unit. If the file has any INT96 column, read or not, they compare at microseconds and drop sub-microsecond digits, unless this option is 16 (TIMESTAMP_NANOSECONDS). Maps to ``set_timestamp_type`` in `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_.
    * - parquet.reader.chunk-read-limit
      - parquet.reader.chunk_read_limit
      - integer
