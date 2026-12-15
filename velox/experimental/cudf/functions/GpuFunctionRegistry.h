@@ -25,6 +25,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/resource_ref.hpp>
 
@@ -52,13 +53,15 @@ struct GpuArgView {
 };
 
 /// Evaluates one registered function over a row range. Instantiated behind the
-/// shadow boundary, once per function and argument types.
+/// shadow boundary, once per function and argument types. The result is
+/// allocated from the output resource of 'resources' and scratch memory from
+/// its temporary resource.
 using GpuLaunchFn = std::unique_ptr<cudf::column> (*)(
     const std::vector<GpuArgView>& arguments,
     cudf::size_type numRows,
     cudf::data_type outputType,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    cudf::memory_resources resources);
 
 /// Argument and return types as lowercase Velox type names, e.g. "double",
 /// derived from SimpleTypeTrait<T>::name.

@@ -17,6 +17,7 @@
 // Host side of the GPU simple-function evaluator. Compiled against real Velox
 // with no shadow include path; it reaches device code only through GpuLaunchFn.
 
+#include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstUtils.h"
@@ -236,7 +237,7 @@ ColumnOrView GpuSfiExpression::eval(
     numRows = inputColumnViews.front().size();
   }
 
-  return launch_(argViews, numRows, outputType_, stream, mr);
+  return launch_(argViews, numRows, outputType_, stream, withTempMr(mr));
 }
 
 void GpuSfiExpression::close() {

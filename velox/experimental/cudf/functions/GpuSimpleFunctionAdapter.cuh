@@ -415,22 +415,22 @@ struct GpuSimpleFunctionAdapter {
       cudf::size_type numRows,
       cudf::data_type outputType,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cudf::memory_resources resources) {
     // The kernel writes TOut into a column of outputType, so a mismatch would
     // write out of bounds.
     CUDF_EXPECTS(
         cudf::size_of(outputType) == sizeof(TOut),
         "Output column element size must match the function's result type");
     auto out = cudf::make_fixed_width_column(
-        outputType, numRows, cudf::mask_state::UNALLOCATED, stream, mr);
+        outputType, numRows, cudf::mask_state::UNALLOCATED, stream, resources);
     if (numRows == 0) {
       return out;
     }
 
-    // Copied before returning: `arguments` is the caller's host memory, which
-    // cudf may read in stream order, after the caller has moved on.
+    // make_device_uvector syncs the stream, so the copy has read the caller's
+    // host memory by the time launch() returns.
     auto deviceArguments = cudf::detail::make_device_uvector(
-        arguments, stream, cudf::get_current_device_resource_ref());
+        arguments, stream, resources.get_temporary_mr());
 
     // Validity only has to be recorded when something can produce a null: an
     // argument that carries a mask, or a function that can decline a row.
@@ -441,9 +441,7 @@ struct GpuSimpleFunctionAdapter {
     auto const needsValidity = anyNullable || !Holder::alwaysSucceeds;
 
     rmm::device_uvector<bool> valid(
-        needsValidity ? numRows : 0,
-        stream,
-        cudf::get_current_device_resource_ref());
+        needsValidity ? numRows : 0, stream, resources.get_temporary_mr());
 
     detail::simpleFunctionKernel<
         Holder,
@@ -463,7 +461,8 @@ struct GpuSimpleFunctionAdapter {
           valid.data(),
           nullptr,
           0);
-      auto [mask, nullCount] = cudf::bools_to_mask(validColumn, stream, mr);
+      auto [mask, nullCount] =
+          cudf::bools_to_mask(validColumn, stream, resources);
       out->set_null_mask(std::move(*mask), nullCount);
     }
     return out;
