@@ -314,6 +314,16 @@ TEST_F(CudfExpressionSelectionTest, gpuSfiCanEvaluate) {
             std::make_shared<core::CallTypedExpr>(
                 returnType, arguments, name)));
   }
+
+  // A name is matched case-insensitively, as on the CPU.
+  EXPECT_TRUE(
+      GpuSfiExpression::canEvaluate(
+          std::make_shared<core::CallTypedExpr>(
+              BIGINT(),
+              std::vector<core::TypedExprPtr>{
+                  std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "a"),
+                  std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "b")},
+              "Bitwise_AND")));
 }
 
 // GPU SFI (priority 75) sits between the function tier (50) and AST (100), so

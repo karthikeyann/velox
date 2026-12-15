@@ -24,6 +24,7 @@
 #include "velox/experimental/cudf/functions/GpuFunctionLookup.h"
 #include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 
+#include "velox/expression/FunctionSignature.h"
 #include "velox/expression/SignatureBinder.h"
 #include "velox/type/TypeCoercer.h"
 
@@ -58,7 +59,9 @@ const gpu_sfi::GpuFunctionEntry* resolve(const core::TypedExprPtr& expr) {
   if (hasNullLiteralArgument(expr)) {
     return nullptr;
   }
-  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  // Keyed by the lowercased name, as Velox looks up its own registries.
+  const auto name =
+      exec::sanitizeName(expr->asUnchecked<core::CallTypedExpr>()->name());
 
   const auto& registry = gpu_sfi::gpuFunctionRegistry();
   auto entries = registry.find(name);
