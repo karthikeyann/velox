@@ -24,29 +24,28 @@
 #include <string>
 
 /// Where a failed VELOX_CHECK in a device-compiled Velox function body records
-/// its row. A check site sits several frames below the kernel and is passed
+/// its error. A check site sits several frames below the kernel and is passed
 /// nothing, so it can reach only its thread index and memory it can name
-/// without a pointer. It finds the launch's per-row buffer through the block's
+/// without a pointer. It finds the evaluation's error word through the block's
 /// shared memory, which is per launch and per block, so concurrent launches on
 /// different streams cannot collide as they would through one __device__
 /// pointer per translation unit.
 namespace facebook::velox::cudf_velox::gpu_sfi {
 
-/// This block's slice of the launch's per-row error buffer, where a failed
-/// check records the row it ends, or null when the launch does not collect.
-/// Set by gpuEnterBlock().
-__device__ inline uint8_t*& gpuBlockDeclinedRows() {
-  __shared__ uint8_t* blockDeclinedRows;
-  return blockDeclinedRows;
+/// The evaluation's error word, which a failed check raises to the worst
+/// GpuErrorKind any row hit, or null when the launch does not collect. Set by
+/// gpuEnterBlock().
+__device__ inline uint32_t*& gpuBlockWorstKind() {
+  __shared__ uint32_t* blockWorstKind;
+  return blockWorstKind;
 }
 
-/// Publishes `blockDeclinedRows`, whose element threadIdx.x records the row
-/// this thread evaluates, or null. A kernel that runs a Velox body calls it
+/// Publishes `worstKind`, or null. A kernel that runs a Velox body calls it
 /// from every thread of the block before any thread runs one, because it
 /// synchronizes the block; the adapter does.
-__device__ inline void gpuEnterBlock(uint8_t* blockDeclinedRows) {
+__device__ inline void gpuEnterBlock(uint32_t* worstKind) {
   if (threadIdx.x == 0) {
-    gpuBlockDeclinedRows() = blockDeclinedRows;
+    gpuBlockWorstKind() = worstKind;
   }
   __syncthreads();
 }
@@ -100,11 +99,15 @@ std::string formatCheckMessage(const Format& format, const Args&... args) {
 /// macro's throw ends the row's evaluation on the CPU. Running on would let the
 /// body use the data a check rejected, and a body may end a value-returning
 /// path in a failure. The row's value and validity are not written. A kernel
-/// must therefore not run a warp- or block-wide operation after calling into a
-/// body.
+/// must therefore not wait on the rest of its block after calling into a body.
+/// A warp vote is allowed: an exited thread takes no part in one.
+///
+/// The error word is raised with atomicMax, so it ends at the worst kind any
+/// row hit; which rows failed is not recorded, since the owner re-evaluates
+/// the whole batch on the CPU.
 [[noreturn]] __device__ inline void gpuDeclineRowAndStop(GpuErrorKind kind) {
-  if (auto* const rows = gpuBlockDeclinedRows(); rows != nullptr) {
-    rows[threadIdx.x] = static_cast<uint8_t>(kind);
+  if (auto* const worstKind = gpuBlockWorstKind(); worstKind != nullptr) {
+    atomicMax(worstKind, static_cast<uint32_t>(kind));
   }
   // exit ends this thread alone; __trap() would fail the whole launch and the
   // launches after it. The clobber keeps the record above ahead of the exit,

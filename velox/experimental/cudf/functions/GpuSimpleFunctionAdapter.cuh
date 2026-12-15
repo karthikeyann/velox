@@ -29,18 +29,20 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
-#include <cudf/transform.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -247,6 +249,11 @@ struct GpuUDFHolder {
   /// which case the caller can skip null rows entirely.
   static constexpr bool isDefaultNullBehavior = !hasCallNullable;
 
+  /// True when every row whose arguments are not null gets a value: the entry
+  /// point returns void, so the function cannot answer null.
+  static constexpr bool alwaysSucceeds = isDefaultNullBehavior &&
+      !hasCallBool && (hasCallVoid || !hasCallNullFreeBool);
+
   /// True when the struct declares the template initialize() Velox calls once
   /// per compiled call site, detected as core::UDFHolder detects it.
   template <typename U, typename = void>
@@ -372,11 +379,25 @@ struct GpuUDFHolder {
 
 namespace detail {
 
+/// The descriptors of a call with a fixed number of arguments, passed to the
+/// kernel by value: a parameter block holds 4 KiB and a descriptor 24 bytes, so
+/// the launch copies nothing to the device. A call with a variadic tail uploads
+/// its descriptors instead, since the tail's view indexes them at run time.
+template <std::size_t N>
+struct GpuArgumentPack {
+  GpuArgView views[N];
+
+  __device__ const GpuArgView& operator[](std::size_t i) const {
+    return views[i];
+  }
+};
+
 /// True when the argument at slot I is null at this row. A variadic slot is
-/// never null; the function reads nullity per element.
-template <typename TIn>
+/// never null; the function reads nullity per element. `TArguments` is a
+/// GpuArgumentPack or a device pointer to uploaded descriptors.
+template <typename TIn, typename TArguments>
 __device__ inline bool
-slotIsNull(const GpuArgView* arguments, std::size_t i, cudf::size_type row) {
+slotIsNull(const TArguments& arguments, std::size_t i, cudf::size_type row) {
   if constexpr (isGpuVariadicView<TIn>::value) {
     return false;
   } else {
@@ -385,11 +406,11 @@ slotIsNull(const GpuArgView* arguments, std::size_t i, cudf::size_type row) {
 }
 
 /// The argument to pass for slot I to call() or callNullFree(). A variadic
-/// pack is last in a signature, so it is the tail of the descriptor array. A
-/// scalar comes back as a reference into the column, a view by value.
-template <typename TIn>
+/// pack is last in a signature, so it is the tail of the uploaded descriptors.
+/// A scalar comes back as a reference into the column, a view by value.
+template <typename TIn, typename TArguments>
 __device__ inline decltype(auto) slotArg(
-    const GpuArgView* arguments,
+    const TArguments& arguments,
     int32_t numArgs,
     std::size_t i,
     cudf::size_type row) {
@@ -402,9 +423,9 @@ __device__ inline decltype(auto) slotArg(
 
 /// The argument to pass for slot I to callNullable(): a null scalar is a null
 /// pointer, and a variadic pack is passed by value.
-template <typename TIn>
+template <typename TIn, typename TArguments>
 __device__ inline auto slotNullableArg(
-    const GpuArgView* arguments,
+    const TArguments& arguments,
     int32_t numArgs,
     std::size_t i,
     cudf::size_type row) {
@@ -416,27 +437,29 @@ __device__ inline auto slotNullableArg(
   }
 }
 
-/// Evaluates one row. The row is null until the body returns a value, since a
-/// failed check in the body ends the thread without coming back here.
-/// `initializeError` is the class of the check the instance's initialize()
-/// failed, or kNone.
-template <typename Holder, typename TOut, typename... TIn, std::size_t... I>
-__device__ void evaluateRow(
+/// Evaluates one row and returns whether it has a value. A failed check in the
+/// body ends the thread without coming back here. `initializeError` is the
+/// class of the check the instance's initialize() failed, or kNone.
+template <
+    typename Holder,
+    typename TOut,
+    typename TArguments,
+    typename... TIn,
+    std::size_t... I>
+__device__ bool evaluateRow(
     typename Holder::udf_struct_t fn,
     GpuErrorKind initializeError,
     TOut* out,
-    bool* valid,
-    const GpuArgView* arguments,
+    const TArguments& arguments,
     int32_t numArgs,
     cudf::size_type row,
     std::index_sequence<I...>) {
-  valid[row] = false;
   TOut result{};
 
   if constexpr (Holder::isDefaultNullBehavior) {
     // call() and callNullFree() are never shown a null.
     if ((slotIsNull<TIn>(arguments, I, row) || ...)) {
-      return;
+      return false;
     }
   }
 
@@ -458,40 +481,83 @@ __device__ void evaluateRow(
   if (ok) {
     out[row] = result;
   }
-  valid[row] = ok;
+  return ok;
 }
 
-template <typename Holder, typename TOut, typename... TIn>
+constexpr unsigned kFullWarpMask = 0xffff'ffffu;
+constexpr int kWarpSize = 32;
+static_assert(
+    kBlockSize % kWarpSize == 0,
+    "Each warp has to cover one whole validity word");
+
+/// Writes this warp's validity bits as one mask word and adds its count of
+/// valid rows to `numValid`. A warp covers exactly one word because the block
+/// size is a multiple of the warp size. A thread a failed check ended takes no
+/// part in the votes, so its row's bit stays clear; the word is written by the
+/// first thread still running, and not at all when none is, which leaves the
+/// word as the caller cleared it.
+__device__ inline void recordValidity(
+    cudf::bitmask_type* validity,
+    cudf::size_type* numValid,
+    bool valid,
+    cudf::size_type warpFirstRow,
+    cudf::size_type numRows) {
+  auto const word = __ballot_sync(kFullWarpMask, valid);
+  auto const running = __ballot_sync(kFullWarpMask, true);
+  auto const lane = static_cast<int>(threadIdx.x % kWarpSize);
+  if (lane == __ffs(static_cast<int>(running)) - 1 && warpFirstRow < numRows) {
+    validity[cudf::word_index(warpFirstRow)] = word;
+    if (word != 0) {
+      atomicAdd(numValid, __popc(word));
+    }
+  }
+}
+
+/// Evaluates every row. `validity` and `numValid` are null together, when no
+/// row's validity can be read; `worstKind` is null when the caller does not
+/// collect. A thread past the last row stays for the warp votes rather than
+/// returning, and no thread waits on the rest of its block after a body runs,
+/// since a failed check ends the thread that hit it.
+template <typename Holder, typename TOut, typename TArguments, typename... TIn>
 __global__ void simpleFunctionKernel(
     typename Holder::udf_struct_t fn,
     GpuErrorKind initializeError,
     TOut* out,
-    bool* valid,
-    uint8_t* declinedRows,
-    const GpuArgView* arguments,
+    cudf::bitmask_type* validity,
+    cudf::size_type* numValid,
+    uint32_t* worstKind,
+    TArguments arguments,
     int32_t numArgs,
     cudf::size_type numRows) {
-  auto const blockFirstRow = static_cast<std::size_t>(blockIdx.x) *
-      static_cast<std::size_t>(blockDim.x);
-  // Before the bounds check, since every thread of the block takes part in its
+  // Before any body runs, since every thread of the block takes part in its
   // barrier.
-  gpuEnterBlock(
-      declinedRows == nullptr ? nullptr : declinedRows + blockFirstRow);
-  auto const row = static_cast<cudf::size_type>(blockFirstRow + threadIdx.x);
-  if (row >= numRows) {
-    return;
+  gpuEnterBlock(worstKind);
+  auto const rowIndex = static_cast<int64_t>(blockIdx.x) * blockDim.x +
+      static_cast<int64_t>(threadIdx.x);
+  auto const hasRow = rowIndex < numRows;
+  auto const row = static_cast<cudf::size_type>(hasRow ? rowIndex : 0);
+  bool valid = false;
+  if (hasRow) {
+    valid = evaluateRow<Holder, TOut, TArguments, TIn...>(
+        fn,
+        initializeError,
+        out,
+        arguments,
+        numArgs,
+        row,
+        std::index_sequence_for<TIn...>{});
   }
-  // The body may end this thread, so nothing after this call may wait on the
-  // rest of the warp or block.
-  evaluateRow<Holder, TOut, TIn...>(
-      fn,
-      initializeError,
-      out,
-      valid,
-      arguments,
-      numArgs,
-      row,
-      std::index_sequence_for<TIn...>{});
+  if (validity != nullptr) {
+    auto const warpFirstRow =
+        rowIndex - static_cast<int64_t>(threadIdx.x % kWarpSize);
+    recordValidity(
+        validity,
+        numValid,
+        valid,
+        static_cast<cudf::size_type>(
+            warpFirstRow < numRows ? warpFirstRow : numRows),
+        numRows);
+  }
 }
 
 } // namespace detail
@@ -502,12 +568,48 @@ template <typename Holder, typename TReturn, typename... TArgs>
 struct GpuSimpleFunctionAdapter {
   using TOut = typename GpuExec::resolver<TReturn>::out_type;
 
+  /// The physical type the kernel reads an argument as.
+  template <typename T>
+  using TIn = typename GpuExec::resolver<T>::in_type;
+
+  /// Whether the signature ends in a variadic pack, which decides how the
+  /// argument descriptors reach the kernel.
+  static constexpr bool kHasVariadicTail =
+      (isGpuVariadicView<TIn<TArgs>>::value || ...);
+
+  /// Queues the kernel, with the descriptors as a GpuArgumentPack or as a
+  /// device pointer.
+  template <typename TArguments>
+  static void launchKernel(
+      const typename Holder::udf_struct_t& fn,
+      GpuErrorKind initializeError,
+      TOut* out,
+      cudf::bitmask_type* validity,
+      cudf::size_type* numValid,
+      uint32_t* worstKind,
+      const TArguments& arguments,
+      int32_t numArgs,
+      cudf::size_type numRows,
+      cuda::stream_ref stream) {
+    detail::simpleFunctionKernel<Holder, TOut, TArguments, TIn<TArgs>...>
+        <<<detail::gridSize(numRows), detail::kBlockSize, 0, stream.get()>>>(
+            fn,
+            initializeError,
+            out,
+            validity,
+            numValid,
+            worstKind,
+            arguments,
+            numArgs,
+            numRows);
+  }
+
   static std::unique_ptr<cudf::column> launch(
       const std::vector<GpuArgView>& arguments,
       const GpuFunctionInstance& instance,
       cudf::size_type numRows,
       cudf::data_type outputType,
-      uint8_t* declinedRows,
+      uint32_t* worstKind,
       cuda::stream_ref stream,
       cudf::memory_resources resources) {
     // The kernel writes TOut into a column of outputType, so a mismatch would
@@ -530,40 +632,84 @@ struct GpuSimpleFunctionAdapter {
       return out;
     }
 
-    // make_device_uvector syncs the stream, so the copy has read the caller's
-    // host memory by the time launch() returns.
-    auto deviceArguments = cudf::detail::make_device_uvector(
-        arguments, stream, resources.get_temporary_mr());
+    // Validity is recorded only where a row's can be read: without a
+    // collector, where a row whose body failed a check is null; or where a row
+    // can be null for an answer, because an argument carries nulls or the
+    // function can return false. With a collector a declined row is not a
+    // third source: the owner discards the whole evaluation and re-runs it on
+    // the CPU, so only a parent node of that discarded evaluation reads it.
+    // Recording validity costs a node a stream synchronization for the count.
+    auto const anyNullable = std::any_of(
+        arguments.begin(), arguments.end(), [](const GpuArgView& argument) {
+          return argument.nullMask != nullptr;
+        });
+    auto const needsValidity =
+        worstKind == nullptr || anyNullable || !Holder::alwaysSucceeds;
 
-    // Recorded for every launch: any body can end its thread at a failed
-    // check, which leaves its row without a value even when no argument is
-    // nullable and the launch does not collect.
-    rmm::device_uvector<bool> valid(
-        numRows, stream, resources.get_temporary_mr());
+    // Cleared, so that a word whose rows all failed a check reads as null.
+    std::optional<decltype(cudf::create_null_mask(
+        numRows, cudf::mask_state::ALL_NULL, stream, resources))>
+        validity;
+    std::optional<rmm::device_scalar<cudf::size_type>> numValid;
+    if (needsValidity) {
+      validity.emplace(
+          cudf::create_null_mask(
+              numRows, cudf::mask_state::ALL_NULL, stream, resources));
+      numValid.emplace(stream, resources.get_temporary_mr());
+      numValid->set_value_to_zero_async(stream);
+    }
 
-    detail::simpleFunctionKernel<
-        Holder,
-        TOut,
-        typename GpuExec::resolver<TArgs>::in_type...>
-        <<<detail::gridSize(numRows), detail::kBlockSize, 0, stream.get()>>>(
-            fn,
-            static_cast<GpuErrorKind>(instance.initializeError),
-            out->mutable_view().template data<TOut>(),
-            valid.data(),
-            declinedRows,
-            deviceArguments.data(),
-            static_cast<int32_t>(arguments.size()),
-            numRows);
+    auto const initializeError =
+        static_cast<GpuErrorKind>(instance.initializeError);
+    auto* const outData = out->mutable_view().template data<TOut>();
+    cudf::bitmask_type* const validityData =
+        needsValidity ? validity->data() : nullptr;
+    auto* const numValidData = needsValidity ? numValid->data() : nullptr;
+    auto const numArgs = static_cast<int32_t>(arguments.size());
+    if constexpr (kHasVariadicTail) {
+      // make_device_uvector syncs the stream, so the copy has read the
+      // caller's host memory by the time launch() returns.
+      auto deviceArguments = cudf::detail::make_device_uvector(
+          arguments, stream, resources.get_temporary_mr());
+      launchKernel<const GpuArgView*>(
+          fn,
+          initializeError,
+          outData,
+          validityData,
+          numValidData,
+          worstKind,
+          deviceArguments.data(),
+          numArgs,
+          numRows,
+          stream);
+    } else {
+      CUDF_EXPECTS(
+          arguments.size() == sizeof...(TArgs),
+          "GPU simple function launched with the wrong number of arguments");
+      detail::GpuArgumentPack<std::max<std::size_t>(sizeof...(TArgs), 1)>
+          pack{};
+      std::copy(arguments.begin(), arguments.end(), pack.views);
+      launchKernel(
+          fn,
+          initializeError,
+          outData,
+          validityData,
+          numValidData,
+          worstKind,
+          pack,
+          numArgs,
+          numRows,
+          stream);
+    }
 
-    auto validColumn = cudf::column_view(
-        cudf::data_type{cudf::type_id::BOOL8},
-        numRows,
-        valid.data(),
-        nullptr,
-        0);
-    auto [mask, nullCount] =
-        cudf::bools_to_mask(validColumn, stream, resources);
-    out->set_null_mask(std::move(*mask), nullCount);
+    if (needsValidity) {
+      // Reading the count synchronizes the stream, the one synchronization a
+      // node with validity pays. A column without nulls keeps no mask.
+      auto const numNulls = numRows - numValid->value(stream);
+      if (numNulls > 0) {
+        out->set_null_mask(std::move(*validity), numNulls);
+      }
+    }
     return out;
   }
 };

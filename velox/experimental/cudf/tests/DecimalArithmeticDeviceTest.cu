@@ -90,7 +90,7 @@ void PrintTo(const Outcome& outcome, std::ostream* os) {
 template <typename In, typename Out, typename Routine>
 __global__ void
 applyOnDevice(Routine routine, const In* in, Out* out, int count) {
-  cudf_velox::gpu_sfi::gpuEnterBlock(/*blockDeclinedRows=*/nullptr);
+  cudf_velox::gpu_sfi::gpuEnterBlock(/*worstKind=*/nullptr);
   for (int i = 0; i < count; ++i) {
     out[i] = routine(in[i]);
   }
