@@ -165,7 +165,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_decimal_arithmetic_device_test
   SOURCES DecimalArithmeticDeviceTest.cu
-  LIBS cudf::cudf Folly::folly
+  LIBS cudf::cudf Folly::folly velox_cudf_gpu_sfi_host
 )
 velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
 
@@ -200,8 +200,8 @@ velox_add_cudf_test(
 # registrations, so it instantiates the same functions.
 velox_add_cudf_test(
   NAME velox_cudf_gpu_function_semantics_test
-  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
-  LIBS cudf::cudf fmt::fmt
+  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu RealCheckMacros.cpp
+  LIBS velox_cudf_gpu_sfi_host velox_exception cudf::cudf fmt::fmt
 )
 set_target_properties(
   velox_cudf_gpu_function_semantics_test

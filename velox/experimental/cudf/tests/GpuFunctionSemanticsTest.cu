@@ -21,12 +21,14 @@
 #include "velox/experimental/cudf/functions/GpuLogicalFunctions.cuh"
 #include "velox/experimental/cudf/functions/GpuSimpleFunctionAdapter.cuh"
 #include "velox/experimental/cudf/tests/MapOnDevice.h"
+#include "velox/experimental/cudf/tests/RealCheckMacros.h"
 #include "velox/experimental/cudf/tests/StreamDelay.h"
 
 // For FOLLY_ALWAYS_INLINE, which the checked-arithmetic structs carry.
 #include "folly/CPortability.h"
 // Bitwise.h calls bits::countBits without including BitUtil.h.
 #include "velox/common/base/BitUtil.h"
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/Macros.h"
 #include "velox/functions/lib/CheckedArithmetic.h"
@@ -44,8 +46,13 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <exception>
+#include <iterator>
 #include <limits>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
@@ -506,6 +513,117 @@ TEST(GpuFunctionSemanticsTest, unconditionalFailureEndsOnlyItsRow) {
   }
 }
 
+// Raises 'macro' from this shadow-compiled unit: on the host it throws, and on
+// the device it declines the thread's row. Keep each use in step with
+// test::raiseInRealUnit(), which compiles the same uses against the real
+// macros.
+__host__ __device__ void raiseInShadowUnit(test::CheckMacro macro) {
+  using test::CheckMacro;
+  const int64_t value{7};
+  switch (macro) {
+    case CheckMacro::kCheck:
+      VELOX_CHECK(value < 0, "Value must be negative: {}", value);
+      return;
+    case CheckMacro::kCheckEq:
+      VELOX_CHECK_EQ(value, 0, "Value must be zero");
+      return;
+    case CheckMacro::kCheckUnsupportedInputUncatchable:
+      VELOX_CHECK_UNSUPPORTED_INPUT_UNCATCHABLE(
+          value < 0, "Value must be negative: {}", value);
+      return;
+    case CheckMacro::kFail:
+      VELOX_FAIL("Failed at {}", value);
+      return;
+    case CheckMacro::kFailUnsupportedInputUncatchable:
+      VELOX_FAIL_UNSUPPORTED_INPUT_UNCATCHABLE("Unsupported input {}", value);
+      return;
+    case CheckMacro::kNyi:
+      VELOX_NYI("Not implemented for {}", value);
+      return;
+    case CheckMacro::kNyiCheck:
+      VELOX_NYI_CHECK(value < 0, "Not implemented for {}", value);
+      return;
+    case CheckMacro::kUnsupported:
+      VELOX_UNSUPPORTED("Unsupported value {}", value);
+      return;
+    case CheckMacro::kFileNotFoundError:
+      VELOX_FILE_NOT_FOUND_ERROR("No file for {}", value);
+      return;
+    case CheckMacro::kTraceLimitExceeded:
+      VELOX_TRACE_LIMIT_EXCEEDED("Trace limit hit at {}", value);
+      return;
+    case CheckMacro::kUnreachable:
+      VELOX_UNREACHABLE("Reached {}", value);
+      return;
+    case CheckMacro::kUserCheck:
+      VELOX_USER_CHECK(value < 0, "Value must be negative: {}", value);
+      return;
+    case CheckMacro::kUserCheckEq:
+      VELOX_USER_CHECK_EQ(value, 0, "Value must be zero");
+      return;
+    case CheckMacro::kUserFail:
+      VELOX_USER_FAIL("Invalid value {}", value);
+      return;
+    case CheckMacro::kArithmeticError:
+      VELOX_ARITHMETIC_ERROR("Overflow at {}", value);
+      return;
+    case CheckMacro::kSchemaMismatchError:
+      VELOX_SCHEMA_MISMATCH_ERROR("Schema mismatch at {}", value);
+      return;
+  }
+}
+
+// On the host, each shadow macro throws the error its real counterpart throws:
+// the same exception type, error source, error code and retriability. A caller
+// decides by those whether a TRY may null the row, what a client is told, and
+// whether to retry, so a check that fails in initialize() must raise the error
+// the CPU raises.
+TEST(GpuFunctionSemanticsTest, hostChecksRaiseTheRealError) {
+  for (const auto macro : test::kAllCheckMacros) {
+    SCOPED_TRACE(test::checkMacroName(macro));
+    const auto real =
+        test::veloxErrorOf([macro] { test::raiseInRealUnit(macro); });
+    const auto shadow =
+        test::veloxErrorOf([macro] { raiseInShadowUnit(macro); });
+    ASSERT_TRUE(real.has_value());
+    ASSERT_TRUE(shadow.has_value());
+    EXPECT_EQ(*shadow, *real);
+  }
+}
+
+// Runs raiseInShadowUnit() on the device, one thread per macro, and records the
+// class each declines its row with.
+__global__ void
+declineEachMacro(const test::CheckMacro* macros, uint8_t* declined, int count) {
+  gpuEnterBlock(declined);
+  if (threadIdx.x < count) {
+    declined[threadIdx.x] = static_cast<uint8_t>(GpuErrorKind::kNone);
+    raiseInShadowUnit(macros[threadIdx.x]);
+  }
+}
+
+// On the device, each macro declines its row with the class of the error its
+// real counterpart throws, so a TRY turns into nulls the rows it would on the
+// CPU and no others.
+TEST(GpuFunctionSemanticsTest, deviceChecksDeclineWithTheRealClass) {
+  const std::vector<test::CheckMacro> macros(
+      std::begin(test::kAllCheckMacros), std::end(test::kAllCheckMacros));
+  const auto declined = mapOnDevice<test::CheckMacro, uint8_t>(
+      macros, [](const test::CheckMacro* in, uint8_t* out, int count) {
+        declineEachMacro<<<1, count>>>(in, out, count);
+      });
+  for (size_t i = 0; i < macros.size(); ++i) {
+    SCOPED_TRACE(test::checkMacroName(macros[i]));
+    const auto real =
+        test::veloxErrorOf([&] { test::raiseInRealUnit(macros[i]); });
+    ASSERT_TRUE(real.has_value());
+    const auto expected = real->exceptionType == "VeloxUserError"
+        ? GpuErrorKind::kUserError
+        : GpuErrorKind::kRuntimeError;
+    EXPECT_EQ(declined[i], static_cast<uint8_t>(expected));
+  }
+}
+
 // bit_count checks its width before counting that many bits of the one word
 // that holds the number. A width outside 2..64 declines the row as a user
 // error, as the CPU raises one, and leaves it null with or without a
@@ -540,6 +658,30 @@ TEST(GpuFunctionSemanticsTest, bitCountStopsAtAFailedWidthCheck) {
       }
     }
   }
+}
+
+// The same check failing on the host, where initialize() runs real function
+// bodies, throws the Velox error with its message instead of recording a row.
+TEST(GpuFunctionSemanticsTest, aFailedCheckThrowsOnTheHost) {
+  int64_t value{-1};
+  try {
+    facebook::velox::functions::CheckedPlusFunction<GpuExec>{}.call(
+        value, std::numeric_limits<int64_t>::max(), int64_t{1});
+    FAIL() << "the overflow did not throw";
+  } catch (const std::exception& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("integer overflow"), std::string::npos)
+        << error.what();
+  }
+}
+
+// The checked arithmetic a shadow-compiled unit runs on the host is its own
+// definition. Under the real name, the linker would keep one copy for both
+// kinds of unit wherever a call is not inlined, and real Velox code could run
+// the copy whose checks are the shadow macros.
+TEST(GpuFunctionSemanticsTest, hostCheckedArithmeticIsNotTheRealDefinition) {
+  const test::CheckedPlusPointer shadow = &checkedPlus<int64_t>;
+  EXPECT_NE(shadow, test::realCheckedPlus());
 }
 
 } // namespace
