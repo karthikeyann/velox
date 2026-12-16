@@ -15,6 +15,13 @@
  */
 #pragma once
 
+#include <climits>
+#include <type_traits>
+
+#include <folly/CPortability.h>
+
+#include "velox/common/base/BitUtil.h"
+#include "velox/common/base/Exceptions.h"
 #include "velox/functions/Macros.h"
 
 namespace facebook::velox::functions::sparksql {
@@ -100,12 +107,23 @@ struct ShiftRightFunction {
 };
 
 template <typename T>
+struct ShiftRightUnsignedFunction {
+  template <typename TInput1, typename TInput2>
+  FOLLY_ALWAYS_INLINE void call(TInput1& result, TInput1 value, TInput2 shift) {
+    using UnsignedType = std::make_unsigned_t<TInput1>;
+    constexpr TInput2 kShiftMask = sizeof(TInput1) * CHAR_BIT - 1;
+    result = static_cast<TInput1>(
+        static_cast<UnsignedType>(value) >> (shift & kShiftMask));
+  }
+};
+
+template <typename T>
 struct BitCountFunction {
   template <typename TInput>
   FOLLY_ALWAYS_INLINE void call(int32_t& result, TInput num) {
-    constexpr int kMaxBits = sizeof(TInput) * CHAR_BIT;
+    // Spark counts the bits of the input sign-extended to 64 bits.
     auto value = static_cast<uint64_t>(num);
-    result = bits::countBits(&value, 0, kMaxBits);
+    result = bits::countBits(&value, 0, 64);
   }
 };
 
