@@ -16,8 +16,9 @@
 
 #include "velox/experimental/cudf/functions/GpuFunctionLookup.h"
 
+#include "velox/expression/FunctionSignature.h"
+
 #include <algorithm>
-#include <cctype>
 #include <unordered_set>
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
@@ -28,15 +29,6 @@ using Registry = std::unordered_map<std::string, std::vector<GpuFunctionEntry>>;
 Registry& registry() {
   static Registry instance;
   return instance;
-}
-
-// Lowercases a function name, as Velox does before keying its registry.
-std::string sanitizeName(const std::string& name) {
-  std::string result(name.size(), '\0');
-  std::transform(name.begin(), name.end(), result.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return result;
 }
 
 // Builds the signature Velox would build for the same function. The device
@@ -74,7 +66,7 @@ bool registerGpuKernel(
 
   bool registeredAll = true;
   for (const auto& alias : aliases) {
-    auto& entries = registry()[sanitizeName(alias)];
+    auto& entries = registry()[exec::sanitizeName(alias)];
 
     // operator== includes variable arity, so an overload differing only in
     // arity is a separate entry.
