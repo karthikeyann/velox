@@ -2904,6 +2904,10 @@ std::unique_ptr<cudf::column> RowConstructorFunction::makeOwnedColumn(
       holder);
 }
 
+void registerCudfFunction(const std::string& name, CudfFunctionSpec spec) {
+  getCudfFunctionRegistry()[name].push_back(std::move(spec));
+}
+
 bool registerCudfFunction(
     const std::string& name,
     CudfFunctionFactory factory,
@@ -2914,8 +2918,13 @@ bool registerCudfFunction(
   if (!overwrite && !registry[name].empty()) {
     return false;
   }
-  registry[name].push_back(
-      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)});
+  registerCudfFunction(
+      name,
+      CudfFunctionSpec{
+          .factory = std::move(factory),
+          .signatures = signatures,
+          .canEvaluate = std::move(canEvaluate),
+      });
   return true;
 }
 
@@ -2930,6 +2939,27 @@ void registerCudfFunctions(
   }
 }
 
+namespace {
+
+// Returns true if 'spec' evaluates 'expr' with the session config.
+bool evaluates(
+    const CudfFunctionSpec& spec,
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config) {
+  // Empty signatures matching must be allowed to handle
+  // the special case of cast.
+  if (!spec.signatures.empty() &&
+      !matchCallAgainstSignatures(expr, spec.signatures)) {
+    return false;
+  }
+  if (!spec.movesValuesOnly && hasCustomComparisonOperand(expr)) {
+    return false;
+  }
+  return !spec.canEvaluate || spec.canEvaluate(expr, config);
+}
+
+} // namespace
+
 std::shared_ptr<CudfFunction> createCudfFunction(
     const std::string& name,
     const core::TypedExprPtr& expr,
@@ -2941,16 +2971,9 @@ std::shared_ptr<CudfFunction> createCudfFunction(
     return nullptr;
   }
   for (const auto& spec : it->second) {
-    // Empty signatures matching must be allowed to handle
-    // the special case of cast.
-    if (!spec.signatures.empty() &&
-        !matchCallAgainstSignatures(expr, spec.signatures)) {
-      continue;
+    if (evaluates(spec, expr, config)) {
+      return spec.factory(name, expr, pool, config);
     }
-    if (spec.canEvaluate && !spec.canEvaluate(expr, config)) {
-      continue;
-    }
-    return spec.factory(name, expr, pool, config);
   }
   return nullptr;
 }
@@ -2960,32 +2983,40 @@ bool registerBuiltinFunctions(const std::string& prefix) {
 
   registerCudfFunction(
       prefix + "cardinality",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool*,
-         const core::QueryConfig&) {
-        return std::make_shared<CardinalityFunction>(expr);
-      },
-      {FunctionSignatureBuilder()
-           .returnType("integer")
-           .argumentType("array(any)")
-           .build()});
+      CudfFunctionSpec{
+          .factory =
+              [](const std::string&,
+                 const core::TypedExprPtr& expr,
+                 memory::MemoryPool*,
+                 const core::QueryConfig&) {
+                return std::make_shared<CardinalityFunction>(expr);
+              },
+          .signatures = {FunctionSignatureBuilder()
+                             .returnType("integer")
+                             .argumentType("array(any)")
+                             .build()},
+          .movesValuesOnly = true,
+      });
 
   // Coalesce is special form and doesn't have a prefix in its name.
   registerCudfFunction(
       "coalesce",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool,
-         const core::QueryConfig&) {
-        return std::make_shared<CoalesceFunction>(expr, pool);
-      },
-      {FunctionSignatureBuilder()
-           .typeVariable("T")
-           .returnType("T")
-           .argumentType("T")
-           .variableArity("T")
-           .build()});
+      CudfFunctionSpec{
+          .factory =
+              [](const std::string&,
+                 const core::TypedExprPtr& expr,
+                 memory::MemoryPool* pool,
+                 const core::QueryConfig&) {
+                return std::make_shared<CoalesceFunction>(expr, pool);
+              },
+          .signatures = {FunctionSignatureBuilder()
+                             .typeVariable("T")
+                             .returnType("T")
+                             .argumentType("T")
+                             .variableArity("T")
+                             .build()},
+          .movesValuesOnly = true,
+      });
 
   // row_constructor is a special form and doesn't have a prefix in its name.
   registerCudfFunction(
@@ -3043,17 +3074,21 @@ bool registerBuiltinFunctions(const std::string& prefix) {
 
   registerCudfFunction(
       "isnotnull",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool*,
-         const core::QueryConfig&) {
-        return std::make_shared<IsNotNullFunction>(expr);
-      },
-      {FunctionSignatureBuilder()
-           .typeVariable("T")
-           .returnType("boolean")
-           .argumentType("T")
-           .build()});
+      CudfFunctionSpec{
+          .factory =
+              [](const std::string&,
+                 const core::TypedExprPtr& expr,
+                 memory::MemoryPool*,
+                 const core::QueryConfig&) {
+                return std::make_shared<IsNotNullFunction>(expr);
+              },
+          .signatures = {FunctionSignatureBuilder()
+                             .typeVariable("T")
+                             .returnType("boolean")
+                             .argumentType("T")
+                             .build()},
+          .movesValuesOnly = true,
+      });
 
   registerCudfFunction(
       prefix + "round",
@@ -3364,34 +3399,42 @@ bool registerBuiltinFunctions(const std::string& prefix) {
                           const core::QueryConfig&) {
     return std::make_shared<SwitchFunction>(expr, pool);
   };
-  registerCudfFunctions(
-      {"switch", "if"},
-      switchFactory,
-      {FunctionSignatureBuilder()
-           .typeVariable("T")
-           .returnType("T")
-           .argumentType("boolean")
-           .argumentType("T")
-           .build()},
-      /*overwrite=*/true,
-      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-        return !expr->inputs()[0]->isConstantKind() &&
-            supportsImplicitNullElse(expr->type());
-      });
-  registerCudfFunctions(
-      {"switch", "if"},
-      switchFactory,
-      {FunctionSignatureBuilder()
-           .typeVariable("T")
-           .returnType("T")
-           .argumentType("boolean")
-           .argumentType("T")
-           .argumentType("T")
-           .build()},
-      /*overwrite=*/true,
-      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-        return !expr->inputs()[0]->isConstantKind();
-      });
+  for (const auto& name : {"switch", "if"}) {
+    registerCudfFunction(
+        name,
+        CudfFunctionSpec{
+            .factory = switchFactory,
+            .signatures = {FunctionSignatureBuilder()
+                               .typeVariable("T")
+                               .returnType("T")
+                               .argumentType("boolean")
+                               .argumentType("T")
+                               .build()},
+            .canEvaluate =
+                [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+                  return !expr->inputs()[0]->isConstantKind() &&
+                      supportsImplicitNullElse(expr->type());
+                },
+            .movesValuesOnly = true,
+        });
+    registerCudfFunction(
+        name,
+        CudfFunctionSpec{
+            .factory = switchFactory,
+            .signatures = {FunctionSignatureBuilder()
+                               .typeVariable("T")
+                               .returnType("T")
+                               .argumentType("boolean")
+                               .argumentType("T")
+                               .argumentType("T")
+                               .build()},
+            .canEvaluate =
+                [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+                  return !expr->inputs()[0]->isConstantKind();
+                },
+            .movesValuesOnly = true,
+        });
+  }
 
   registerCudfFunctions(
       // No signatures required for cast and try_cast. They are special forms.
@@ -4011,10 +4054,8 @@ bool FunctionExpression::canEvaluate(
         expr->inputs()[0]->type()->kind() == TypeKind::ROW;
   }
 
-  // A cast or a registered function would compare or convert these values by
-  // their physical type. Declining every such node, including ones that only
-  // pass the value through, is deliberately conservative.
-  if (hasCustomComparisonOperand(expr)) {
+  // A cast would convert these values by their physical type.
+  if (expr->isCastKind() && hasCustomComparisonOperand(expr)) {
     return false;
   }
 
@@ -4058,14 +4099,9 @@ bool FunctionExpression::canEvaluate(
     return expr->isCastKind();
   }
   for (const auto& spec : it->second) {
-    if (!spec.signatures.empty() &&
-        !matchCallAgainstSignatures(expr, spec.signatures)) {
-      continue;
+    if (evaluates(spec, expr, config)) {
+      return true;
     }
-    if (spec.canEvaluate && !spec.canEvaluate(expr, config)) {
-      continue;
-    }
-    return true;
   }
   return false;
 }

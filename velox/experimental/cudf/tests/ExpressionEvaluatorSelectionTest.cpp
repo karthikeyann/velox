@@ -271,11 +271,7 @@ TEST_F(
         "t0 = t1",
         "t0 < t1",
         "ip0 = ip1",
-        "ip0 < ip1",
-        // The type check looks inside nested types. cardinality() reads no
-        // element, so declining it is conservative; it may run on the GPU once
-        // evaluators distinguish the nodes that read these values.
-        "cardinality(a0)"}) {
+        "ip0 < ip1"}) {
     SCOPED_TRACE(sql);
     auto expr =
         optimizeTypedExpr(sql, rowType, queryCtx_.get(), execCtx_.get());
@@ -290,6 +286,96 @@ TEST_F(
   auto column =
       optimizeTypedExpr("tz0", rowType, queryCtx_.get(), execCtx_.get());
   EXPECT_TRUE(canExprRunOnGpu(column, queryCtx_.get(), pool_.get()));
+}
+
+// A function that only moves these values runs on their physical value. AST
+// and JIT still decline: their operators would compare it. A reader above such
+// a call keeps the expression on the CPU.
+TEST_F(
+    CudfExpressionSelectionTest,
+    customComparisonValuesPassThroughFunctions) {
+  auto rowType = ROW(
+      {{"k", BIGINT()},
+       {"tz0", TIMESTAMP_WITH_TIME_ZONE()},
+       {"tz1", TIMESTAMP_WITH_TIME_ZONE()},
+       {"a0", ARRAY(TIMESTAMP_WITH_TIME_ZONE())}});
+  for (const auto& sql :
+       {"coalesce(tz0, tz1)",
+        "if(k > 1, tz0, tz1)",
+        "case when k > 1 then tz0 end",
+        "case when k > 1 then tz0 else tz1 end",
+        "tz0 is null",
+        "cardinality(a0)"}) {
+    SCOPED_TRACE(sql);
+    auto expr =
+        optimizeTypedExpr(sql, rowType, queryCtx_.get(), execCtx_.get());
+    EXPECT_FALSE(ASTExpression::canEvaluate(expr));
+    EXPECT_FALSE(JitExpression::canEvaluate(expr));
+    EXPECT_TRUE(
+        FunctionExpression::canEvaluate(expr, queryCtx_->queryConfig()));
+    EXPECT_TRUE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
+  }
+
+  for (const auto& sql :
+       {"coalesce(tz0, tz1) = tz1",
+        "coalesce(tz0, tz1) < tz1",
+        "cast(coalesce(tz0, tz1) as varchar)"}) {
+    SCOPED_TRACE(sql);
+    auto expr =
+        optimizeTypedExpr(sql, rowType, queryCtx_.get(), execCtx_.get());
+    EXPECT_FALSE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
+  }
+}
+
+// Only a function registered as moving values evaluates a call over a
+// custom-comparison type, whatever its signature accepts.
+TEST_F(CudfExpressionSelectionTest, customComparisonNeedsMovesValuesOnly) {
+  const auto unusedFactory = [](const std::string&,
+                                const core::TypedExprPtr&,
+                                memory::MemoryPool*,
+                                const core::QueryConfig&) {
+    return std::shared_ptr<CudfFunction>();
+  };
+  const std::vector<exec::FunctionSignaturePtr> anyArgument = {
+      exec::FunctionSignatureBuilder()
+          .returnType("bigint")
+          .argumentType("any")
+          .build()};
+  registerCudfFunction(
+      "test_reads_values",
+      CudfFunctionSpec{.factory = unusedFactory, .signatures = anyArgument});
+  registerCudfFunction(
+      "test_moves_values",
+      CudfFunctionSpec{
+          .factory = unusedFactory,
+          .signatures = anyArgument,
+          .movesValuesOnly = true,
+      });
+
+  const auto& config = queryCtx_->queryConfig();
+  const auto call = [](const TypePtr& argumentType, const std::string& name) {
+    return std::make_shared<core::CallTypedExpr>(
+        BIGINT(),
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::FieldAccessTypedExpr>(argumentType, "c")},
+        name);
+  };
+  for (const auto& type : std::vector<TypePtr>{
+           TIMESTAMP_WITH_TIME_ZONE(),
+           ARRAY(TIMESTAMP_WITH_TIME_ZONE()),
+           ROW("f", IPADDRESS()),
+       }) {
+    SCOPED_TRACE(type->toString());
+    EXPECT_FALSE(
+        FunctionExpression::canEvaluate(
+            call(type, "test_reads_values"), config));
+    EXPECT_TRUE(
+        FunctionExpression::canEvaluate(
+            call(type, "test_moves_values"), config));
+  }
+  EXPECT_TRUE(
+      FunctionExpression::canEvaluate(
+          call(BIGINT(), "test_reads_values"), config));
 }
 
 TEST_F(CudfExpressionSelectionTest, astTopLevelWithFunctionPrecompute) {

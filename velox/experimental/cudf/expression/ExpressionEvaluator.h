@@ -112,7 +112,16 @@ struct CudfFunctionSpec {
   std::vector<exec::FunctionSignaturePtr> signatures;
   // If set, this must return true before the factory is selected.
   CudfCanEvaluate canEvaluate;
+  // True if the function only moves, selects or counts its argument values and
+  // never compares, hashes, orders or converts them. Only such a function
+  // evaluates a call over a type with a custom comparison, whose values it
+  // sees as their physical type.
+  bool movesValuesOnly{false};
 };
+
+/// Registers a function implementation after the ones already registered under
+/// the name; the first matching registration wins.
+void registerCudfFunction(const std::string& name, CudfFunctionSpec spec);
 
 /// Registers a function implementation with an optional eligibility predicate.
 /// If overwrite is false, returns false when the name is already registered.

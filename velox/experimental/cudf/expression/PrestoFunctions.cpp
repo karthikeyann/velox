@@ -324,17 +324,21 @@ void registerPrestoFunctions(const std::string& prefix) {
   // Presto special form functions don't have a prefix.
   registerCudfFunction(
       "is_null",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool*,
-         const core::QueryConfig&) {
-        return std::make_shared<IsNullFunction>(expr);
-      },
-      {FunctionSignatureBuilder()
-           .typeVariable("T")
-           .returnType("boolean")
-           .argumentType("T")
-           .build()});
+      CudfFunctionSpec{
+          .factory =
+              [](const std::string&,
+                 const core::TypedExprPtr& expr,
+                 memory::MemoryPool*,
+                 const core::QueryConfig&) {
+                return std::make_shared<IsNullFunction>(expr);
+              },
+          .signatures = {FunctionSignatureBuilder()
+                             .typeVariable("T")
+                             .returnType("boolean")
+                             .argumentType("T")
+                             .build()},
+          .movesValuesOnly = true,
+      });
 
   // CastFunction's cast from VARCHAR and cast from TIMESTAMP to VARCHAR follow
   // Presto's rules.
