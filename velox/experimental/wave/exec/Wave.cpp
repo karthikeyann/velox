@@ -24,6 +24,11 @@ DEFINE_int32(
     4,
     "Number of rows per thread in generated kernels");
 DEFINE_bool(wave_timing, true, "Enable Wave perf timers");
+DEFINE_int32(
+    wave_varlen_units_per_row,
+    0,
+    "If > 0, overrides the expected allocation per row of variable length "
+    "results. Used for testing retries");
 DEFINE_bool(
     wave_print_time,
     false,
@@ -187,8 +192,14 @@ WaveVector* Executable::operandVector(OperandId id, const TypePtr& type) {
 WaveStream::~WaveStream() {
   // Wait for device side activity. Memory accessed from device is live until
   // the streams are deleted, so block here.
+  // A device error, e.g. a kernel fault, is reported by the operation that
+  // saw it first. Throwing from a destructor would terminate the process.
   for (auto& stream : streams_) {
-    stream->wait();
+    try {
+      stream->wait();
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Error waiting for a stream in ~WaveStream: " << e.what();
+    }
   }
   for (auto& exe : executables_) {
     if (exe->releaser) {
@@ -330,24 +341,27 @@ void WaveStream::releaseEvent(std::unique_ptr<Event>&& event) {
 }
 
 OperatorState* WaveStream::operatorState(int32_t id) {
-  auto it = taskStateMap_->states.find(id);
-  if (it != taskStateMap_->states.end()) {
-    return it->second.get();
-  }
-  return nullptr;
+  return operatorStateShared(id).get();
 }
 
 std::shared_ptr<OperatorState> WaveStream::operatorStateShared(int32_t id) {
-  auto it = taskStateMap_->states.find(id);
-  if (it != taskStateMap_->states.end()) {
-    return it->second;
+  auto findState =
+      [id](OperatorStateMap& map) -> std::shared_ptr<OperatorState> {
+    std::lock_guard<std::mutex> lock(map.mutex);
+    const auto it = map.states.find(id);
+    return it == map.states.end() ? nullptr : it->second;
+  };
+  // State ids are unique in the Task, so a state is in one of the maps.
+  if (auto state = findState(*driverStateMap_)) {
+    return state;
   }
-  return nullptr;
+  return findState(*taskStateMap_);
 }
 
 OperatorState* WaveStream::newState(ProgramState& init) {
   auto stateShared = init.create(*this);
-  taskStateMap_->states[init.stateId] = stateShared;
+  auto* states = init.isDriverLocal ? driverStateMap_ : taskStateMap_;
+  states->states[init.stateId] = stateShared;
   return stateShared.get();
 }
 
@@ -599,11 +613,32 @@ void WaveStream::ensureVector(
   if (!vector) {
     vector = std::make_unique<WaveVector>(op.type, arena());
   }
+  VELOX_CHECK_NOT_NULL(vector);
   bool nullable = isNullable(op);
-  if (false /*hostOutputOperands_.contains(op.id)*/) {
-    VELOX_NYI();
-  } else {
-    vector->resize(numRows < 0 ? numRows_ : numRows, nullable);
+  vector->resize(numRows < 0 ? numRows_ : numRows, nullable);
+  if ((!op.inputs.empty() || op.childOverrides) &&
+      (op.type->isArray() || op.type->isMap())) {
+    vector->ensureOverrides();
+  }
+  if (!op.inputs.empty() && op.type->isRow()) {
+    vector->ensureFields();
+  }
+  if (op.varlenAllocates || op.varlenMayGiveUp) {
+    std::vector<WaveVector::BodySite> body;
+    body.reserve(op.lambdaAllocations.size());
+    for (auto& allocation : op.lambdaAllocations) {
+      body.push_back(
+          {allocation.type.get(),
+           allocation.levels,
+           FLAGS_wave_varlen_units_per_row > 0 ? FLAGS_wave_varlen_units_per_row
+                                               : allocation.unitsPerRow});
+    }
+    vector->prepareVarlen(
+        FLAGS_wave_varlen_units_per_row > 0 ? FLAGS_wave_varlen_units_per_row
+                                            : op.varlenUnitsPerRow,
+        isRetryLaunch_,
+        op.varlenLevels,
+        body);
   }
 }
 
@@ -623,6 +658,33 @@ bool WaveStream::isNullable(const AbstractOperand& op) const {
     return false;
   }
   return true;
+}
+
+int32_t** FOLLY_NULLABLE
+WaveStream::sharedWrapArray(const Executable& exe, int32_t wrap) {
+  auto it = wrapArrays_.find(wrap);
+  if (it == wrapArrays_.end() || it->second.first == &exe) {
+    return nullptr;
+  }
+  for (auto& installed : executables_) {
+    if (installed.get() == it->second.first) {
+      return it->second.second;
+    }
+  }
+  return nullptr;
+}
+
+int32_t* WaveStream::retryPending() {
+  if (!retryPending_) {
+    retryPending_ = arena_->allocate<int32_t>(1);
+    *retryPending_->as<int32_t>() = 0;
+  }
+  return retryPending_->as<int32_t>();
+}
+
+void WaveStream::clearRetryPending() {
+  *retryPending() = 0;
+  launchSeq_ = 0;
 }
 
 void WaveStream::exeLaunchInfo(
@@ -646,28 +708,25 @@ void WaveStream::exeLaunchInfo(
     }
   });
 
-  exe.localOperands.forEach([&](auto id) {
+  auto addLocalWrap = [&](auto id) {
     auto op = operandAt(id);
-    if (op->wrappedAt != AbstractOperand::kNoWrap) {
-      if (info.inputWrap.find(id) == info.inputWrap.end()) {
-        if (info.localWrap.find(op->wrappedAt) == info.localWrap.end()) {
-          info.localWrap[op->wrappedAt] = reinterpret_cast<int32_t**>(
-              info.localWrap.size() * numBlocks * sizeof(void*));
-        }
-      }
+    const auto wrap = op->wrappedAt;
+    if (wrap == AbstractOperand::kNoWrap ||
+        info.inputWrap.find(wrap) != info.inputWrap.end() ||
+        info.localWrap.find(wrap) != info.localWrap.end()) {
+      return;
     }
-  });
-  exe.outputOperands.forEach([&](auto id) {
-    auto op = operandAt(id);
-    if (op->wrappedAt != AbstractOperand::kNoWrap) {
-      if (info.inputWrap.find(id) == info.inputWrap.end()) {
-        if (info.localWrap.find(op->wrappedAt) == info.localWrap.end()) {
-          info.localWrap[op->wrappedAt] = reinterpret_cast<int32_t**>(
-              info.localWrap.size() * numBlocks * sizeof(void*));
-        }
-      }
+    if (auto* shared = sharedWrapArray(exe, wrap)) {
+      info.inputWrap[wrap] = shared;
+      return;
     }
-  });
+    // An offset, relocated by offsetAddress() once the buffer is allocated.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    info.localWrap[wrap] = reinterpret_cast<int32_t**>(
+        info.localWrap.size() * numBlocks * sizeof(void*));
+  };
+  exe.localOperands.forEach(addLocalWrap);
+  exe.outputOperands.forEach(addLocalWrap);
   if (exe.programShared) {
     info.numExtraWrap = exe.programShared->extraWrap().size();
     exe.programShared->extraWrap().forEach([&](auto id) {
@@ -726,6 +785,7 @@ void WaveStream::fillOperands(
         addBytes<int32_t**>(
             indicesBegin, static_cast<int32_t>(reinterpret_cast<int64_t>(ptr))),
         deviceOffset);
+    wrapArrays_[id] = {&exe, info.localWrap[id]};
   }
   exe.wraps = std::move(info.localWrap);
   for (auto& [id, ptr] : info.inputWrap) {
@@ -855,8 +915,13 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   int32_t size = 2 * numBlocks * sizeof(int32_t);
   std::vector<ExeLaunchInfo> info(exes.size());
   // 2 pointers per exe: TB program and start of its param array and 1 int for
-  // start PC. Round to 3 for alignment.
-  size += exes.size() * sizeof(void*) * 3;
+  // start PC per exe or per branch.
+  size += static_cast<int32_t>(
+      exes.size() * sizeof(void*) * 2 +
+      bits::roundUp(
+          std::max(static_cast<int32_t>(exes.size()), numBranches) *
+              sizeof(int32_t),
+          8));
   auto operandOffset = size;
   // Exe dependent sizes for operands.
   int32_t operandBytes = 0;
@@ -896,6 +961,8 @@ LaunchControl* WaveStream::prepareProgramLaunch(
     control.allocate(size, deviceArena_);
   }
   control.sharedMemorySize = shared;
+  control.params.retryPending = retryPending();
+  control.params.launchSeq = ++launchSeq_;
   // Now we fill in the various arrays in the host image and put their device
   // addresses in 'control'.
   auto start = control.hostData->as<int32_t>();
@@ -927,7 +994,7 @@ LaunchControl* WaveStream::prepareProgramLaunch(
     // Memory is already set to all 0.
     for (auto i = 0; i < inputBlocksPerExe; ++i) {
       status[i].numRows =
-          i == inputBlocksPerExe - 1 ? inputRows % kBlockSize : kBlockSize;
+          std::min<int32_t>(kBlockSize, numRows_ - i * kBlockSize);
     }
   } else if (!inputControl) {
     // No input control and retry. the statuses are as left by the previous try.
@@ -940,13 +1007,24 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   int32_t fill = 0;
   for (auto i = 0; i < exes.size(); ++i) {
     if (isContinue) {
-      if (control.programInfo[i].advance.empty()) {
-        startPC[i] = -1;
+      int32_t label = control.programInfo[i].advance.empty()
+          ? -1
+          : control.programInfo[i].advance.continueLabel;
+      if (exes.size() > 1) {
+        startPC[i] = label;
       } else {
-        startPC[i] = control.programInfo[i].advance.continueLabel;
+        // The branches of a multibox kernel share one continue label. On a
+        // retry, boxes with no rows to retry return at once.
+        for (auto branch = 0; branch < numBranches; ++branch) {
+          const bool skip = isRetry && branch < control.retryBranches.size() &&
+              !control.retryBranches[branch];
+          startPC[branch] = skip ? kSkipBranch : label;
+        }
       }
     }
+    isRetryLaunch_ = isRetry;
     fillOperands(*exes[i], operandStart, control.deviceOffset(), info[i]);
+    isRetryLaunch_ = false;
     if (exes.size() == 1) {
       control.params.extraWraps = info[0].firstExtraWrap;
       control.params.numExtraWraps = exes[0]->programShared->extraWrap().size();
@@ -1038,6 +1116,13 @@ std::vector<T> copyToHost(const T* deviceAddress, int32_t n) {
   stream.wait();
   return result;
 }
+
+template <typename T>
+void copyToDevice(T* deviceAddress, const std::vector<T>& data) {
+  Stream stream;
+  stream.hostToDeviceAsync(deviceAddress, data.data(), data.size() * sizeof(T));
+  stream.wait();
+}
 } // namespace
 
 int32_t WaveStream::getOutput(
@@ -1070,6 +1155,13 @@ int32_t WaveStream::getOutput(
   const auto status = copyToHost(control->params.status, numBlocks);
   for (auto i = 0; i < operands.size(); ++i) {
     auto id = operands[i];
+    // Converting turns the nulls into bits in place, so an operand that is
+    // many results is converted once.
+    auto first = std::find(operands.begin(), operands.begin() + i, id);
+    if (first != operands.begin() + i) {
+      vectors[i] = vectors[first - operands.begin()];
+      continue;
+    }
     auto exe = operandExecutable(id);
     auto ordinal = exe->outputOperands.ordinal(id);
     // The wraps are written on device.
@@ -1101,6 +1193,31 @@ void AggregateOperatorState::headerToHost(Stream& stream) {
 
 void AggregateOperatorState::headerToDevice(Stream& stream) {
   stream.hostToDeviceAsync(deviceHead, hostHead(), headSize);
+}
+
+void AggregateOperatorState::resetSink() {
+  VELOX_CHECK_NOT_NULL(partialRows);
+  auto stream = WaveStream::streamFromReserve();
+  headerToHost(*stream);
+  stream->memset(buckets->as<char>(), 0, buckets->size());
+  hostTable()->numDistinct = 0;
+  const auto capacity = static_cast<uint32_t>(partialRows->size());
+  new (hostAllocators()) HashPartitionAllocator(
+      partialRows->as<char>(), capacity, capacity, rowSize);
+  clearFreeRowBits(hostAllocators()->ranges[0], *stream);
+  auto& accumulatorArena = hostHead()->accumulatorArena;
+  accumulatorArena.fill = 0;
+  accumulatorArena.bytesNeeded = 0;
+  setSizesToSafe();
+  headerToDevice(*stream);
+  stream->wait();
+  WaveStream::releaseStream(std::move(stream));
+  isNew = true;
+  ranges.clear();
+  rangeIdx = 0;
+  rowIdx = 0;
+  numRows = 0;
+  bytes = 0;
 }
 
 void clearFreeRowBits(const AllocationRange& range, Stream& stream) {
@@ -1135,7 +1252,9 @@ void initHashTable(
       numBuckets - 1,
       0,
       reinterpret_cast<RowAllocator*>(state.hashTable + 1));
-  WaveBufferPtr rows = arena.allocate<char>(rowSize * numRows);
+  // The range starts with a bit per row for freed rows.
+  WaveBufferPtr rows =
+      arena.allocate<char>(rowSize * numRows + bits::roundUp(numRows, 64) / 8);
   state.buffers.push_back(rows);
   new (state.hostAllocators()) HashPartitionAllocator(
       rows->as<char>(), rows->size(), rows->size(), rowSize);
@@ -1178,6 +1297,16 @@ void WaveStream::makeAggregate(
     control.rowSize = inst.rowSize();
     reinterpret_cast<WaveKernelStream*>(stream.get())
         ->setupAggregation(control, 0, nullptr);
+  } else if (inst.isResettableSink()) {
+    // A partial group by gets its full size at once and does not grow. The
+    // table is at most 5/6 full, see GpuHashTableBase::maxEntries.
+    const auto maxRows = static_cast<int32_t>(inst.maxPartialRows);
+    const auto numBuckets = static_cast<int32_t>(bits::nextPowerOfTwo(
+        bits::divRoundUp(maxRows * 6 / 5 + 32, GpuBucketMembers::kNumSlots)));
+    initHashTable(
+        state, *arena_, inst.rowSize(), numBuckets, true, maxRows, *stream);
+    VELOX_CHECK(!state.buffers.empty());
+    state.partialRows = state.buffers.back();
   } else {
     const auto numBuckets = static_cast<int32_t>(
         bits::nextPowerOfTwo(FLAGS_wave_init_group_by_buckets));
@@ -1237,7 +1366,7 @@ void WaveStream::throwIfError(std::function<void(const KernelError*)> action) {
   auto hostSide = hostBlockStatus();
   int32_t errorOffset = bits::roundUp(numBlocks * sizeof(BlockStatus), 8);
   auto error = addBytes<KernelError*>(hostSide, errorOffset);
-  if (error->messageEnum) {
+  if (error->errorKey) {
     setError();
     action(error);
   }
@@ -1317,23 +1446,16 @@ void Program::getOperatorStates(WaveStream& stream, std::vector<void*>& ptrs) {
   ptrs.resize(operatorStates_.size());
   for (auto i = 0; i < operatorStates_.size(); ++i) {
     auto& operatorState = *operatorStates_[i];
-    if (operatorState.isGlobal) {
-      auto* taskStates = stream.taskStateMap();
-      std::lock_guard<std::mutex> l(taskStates->mutex);
-      auto* state = stream.operatorState(operatorState.stateId);
-      if (!state) {
-        VELOX_CHECK_NOT_NULL(operatorState.create);
-        state = stream.newState(operatorState);
-      }
-      ptrs[i] = state->devicePtr();
-    } else {
-      auto* state = stream.operatorState(operatorState.stateId);
-      if (!state) {
-        VELOX_CHECK_NOT_NULL(operatorState.create);
-        state = stream.newState(operatorState);
-      }
-      ptrs[i] = state->devicePtr();
+    auto* states = operatorState.isDriverLocal ? stream.driverStateMap()
+                                               : stream.taskStateMap();
+    std::lock_guard<std::mutex> lock(states->mutex);
+    const auto it = states->states.find(operatorState.stateId);
+    auto* state = it == states->states.end() ? nullptr : it->second.get();
+    if (!state) {
+      VELOX_CHECK_NOT_NULL(operatorState.create);
+      state = stream.newState(operatorState);
     }
+    ptrs[i] = state->devicePtr();
   }
 }
 
@@ -1360,11 +1482,68 @@ exec::BlockingReason Program::isBlocked(
   return exec::BlockingReason::kNotBlocked;
 }
 
+namespace {
+// Marks the lanes that a kernel with variable length calls turned off for
+// retry with kContinue. The boxes of a multibox kernel record only the lanes
+// they turn off, so a lane retried successfully keeps kContinue, which is
+// active. The launch is complete.
+void markRetriedLanes(WaveStream& stream, LaunchControl* control) {
+  VELOX_CHECK_NOT_NULL(control);
+  const auto numBlocks =
+      bits::roundUp(stream.numRows(), kBlockSize) / kBlockSize;
+  auto status = copyToHost(control->params.status, numBlocks);
+  VELOX_CHECK_EQ(status.size(), static_cast<size_t>(numBlocks));
+  for (auto block = 0; block < numBlocks; ++block) {
+    for (auto lane = 0; lane < status[block].numRows; ++lane) {
+      if (status[block].errors[lane] == ErrorCode::kInsufficientMemory) {
+        status[block].errors[lane] = ErrorCode::kContinue;
+      }
+    }
+  }
+  copyToDevice(control->params.status, status);
+}
+} // namespace
+
 AdvanceResult Program::canAdvance(
     WaveStream& stream,
     LaunchControl* control,
     int32_t programIdx) {
+  // All variable length calls in the kernel fix up their space and given up
+  // rows, then the kernel continues once for all of them.
+  AdvanceResult varlenResult;
+  std::vector<bool> retryBranches(std::max<int32_t>(1, numBranches()), false);
+  for (int32_t i = 0; i < instructions_.size(); ++i) {
+    if (instructions_[i]->opCode != OpCode::kVarlen) {
+      continue;
+    }
+    auto result = instructions_[i]->canAdvance(stream, control, nullptr, i);
+    if (result.empty()) {
+      continue;
+    }
+    retryBranches.at(instructions_[i]->as<AbstractVarlen>().branchIdx) = true;
+    if (varlenResult.empty()) {
+      varlenResult = result;
+      varlenResult.instructionIdx = i;
+      varlenResult.programIdx = programIdx;
+    }
+  }
+  if (control) {
+    // Only a retry of variable length calls skips boxes. Other retries, like
+    // a hash build that needs more space, run all boxes.
+    if (varlenResult.empty()) {
+      control->retryBranches.clear();
+    } else {
+      control->retryBranches = std::move(retryBranches);
+    }
+  }
+  if (!varlenResult.empty()) {
+    markRetriedLanes(stream, control);
+    return varlenResult;
+  }
   for (int32_t i = instructions_.size() - 1; i >= 0; --i) {
+    if (instructions_[i]->opCode == OpCode::kVarlen) {
+      continue;
+    }
     auto* instruction = instructions_[i].get();
     OperatorState* state = nullptr;
     auto stateId = instruction->stateId();
@@ -1372,6 +1551,23 @@ AdvanceResult Program::canAdvance(
       state = stream.operatorState(stateId.value());
     }
     auto result = instruction->canAdvance(stream, control, state, i);
+    if (!result.empty()) {
+      result.instructionIdx = i;
+      result.programIdx = programIdx;
+      return result;
+    }
+  }
+  return {};
+}
+
+AdvanceResult Program::finish(WaveStream& stream, int32_t programIdx) {
+  for (auto i = static_cast<int32_t>(instructions_.size()) - 1; i >= 0; --i) {
+    auto* instruction = instructions_[i].get();
+    OperatorState* state = nullptr;
+    if (auto stateId = instruction->stateId()) {
+      state = stream.operatorState(stateId.value());
+    }
+    auto result = instruction->finish(stream, state);
     if (!result.empty()) {
       result.instructionIdx = i;
       result.programIdx = programIdx;

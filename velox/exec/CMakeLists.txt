@@ -37,6 +37,7 @@ velox_add_library(
   ExchangeTransportRegistry.cpp
   ExchangeWiring.cpp
   FileExchangeFormat.cpp
+  FileExchange.cpp
   FileExchangeSink.cpp
   FileExchangeSource.cpp
   MaterializedOutputBuffer.cpp
@@ -46,7 +47,7 @@ velox_add_library(
   Expand.cpp
   FilterProject.cpp
   fixedpoint/FixedPointLoop.cpp
-  fixedpoint/FixedPointSplit.cpp
+  fixedpoint/FixedPointOptions.cpp
   fixedpoint/FixedPointVerdicts.cpp
   fixedpoint/PersistentState.cpp
   fixedpoint/StateHashJoin.cpp
@@ -102,6 +103,7 @@ velox_add_library(
   ScaledScanController.cpp
   SortBuffer.cpp
   SortedAggregations.cpp
+  Sorter.cpp
   SpatialJoinBuild.cpp
   SpatialJoinProbe.cpp
   Spill.cpp
@@ -158,12 +160,12 @@ velox_add_library(
   ExchangeWiring.h
   Expand.h
   FileExchangeFormat.h
+  FileExchange.h
   FileExchangeSink.h
   FileExchangeSource.h
   FilterProject.h
   fixedpoint/FixedPointLoop.h
   fixedpoint/FixedPointOptions.h
-  fixedpoint/FixedPointSplit.h
   fixedpoint/FixedPointStatNames.h
   fixedpoint/FixedPointVerdicts.h
   fixedpoint/PersistentState.h
@@ -238,6 +240,7 @@ velox_add_library(
   SimpleAggregateAdapter.h
   SortBuffer.h
   SortedAggregations.h
+  Sorter.h
   SpatialIndex.h
   SpatialJoinBuild.h
   SpatialJoinProbe.h
@@ -294,6 +297,7 @@ velox_link_libraries(
   velox_exec_window
   velox_expression
   velox_file
+  velox_key_encoder
   velox_presto_serializer
   velox_trace
   velox_time

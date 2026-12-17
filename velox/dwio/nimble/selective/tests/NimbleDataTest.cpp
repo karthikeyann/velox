@@ -59,14 +59,14 @@ class NimbleDataTest : public ::testing::Test,
   Readers makeReaders(
       const RowVectorPtr& expected,
       const std::string& file,
-      const std::shared_ptr<common::ScanSpec>& scanSpec) {
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      bool trackRowSize = false) {
     auto readFile = std::make_shared<InMemoryReadFile>(file);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
+    dwio::common::ReaderOptions options(pool(), scanSpec);
     options.setDataIoStats(dataIoStats_);
     options.setMetadataIoStats(metadataIoStats_);
-    options.setScanSpec(scanSpec);
     Readers readers;
     readers.reader = factory->createReader(
         std::make_unique<dwio::common::BufferedInput>(
@@ -74,8 +74,8 @@ class NimbleDataTest : public ::testing::Test,
         options);
     auto type = asRowType(expected->type());
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(type);
+    rowOptions.setTrackRowSize(trackRowSize);
     readers.rowReader = readers.reader->createRowReader(rowOptions);
     return readers;
   }
@@ -94,7 +94,7 @@ class NimbleDataTest : public ::testing::Test,
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<InMemoryReadFile>(file),
             FileIoContext{.pool = pool()}),
-        dwio::common::ReaderOptions(pool()));
+        dwio::common::ReaderOptions(pool(), nullptr));
   }
 
   void validate(
@@ -301,6 +301,55 @@ TEST_F(NimbleDataTest, rebindNullsDecoder) {
   }
 }
 
+// readSkippedNulls() decodes the nulls of the rows a skip moves past, as
+// readNulls() does, into a buffer it reuses across calls.
+TEST_F(NimbleDataTest, readSkippedNulls) {
+  constexpr vector_size_t kNumRows{40};
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector({
+          makeArrayVector<int64_t>(
+              kNumRows,
+              [](auto row) { return 1 + row % 3; },
+              [](auto index) { return index; },
+              nullEvery(3)),
+          makeRowVector({makeFlatIdentityVector<int32_t>(kNumRows)}),
+      }));
+  const auto readerBase = makeReaderBase(file);
+  const auto& schema = readerBase->nimbleSchema()->asRow();
+  const EncodingFactory encodingFactory;
+  StripeStreams streams(readerBase);
+  streams.setStripe(0);
+  NimbleData arrayData(
+      schema.childAt(0),
+      streams,
+      *pool(),
+      /*inMapDecoder=*/nullptr,
+      encodingFactory);
+  NimbleData rowData(
+      schema.childAt(1),
+      streams,
+      *pool(),
+      /*inMapDecoder=*/nullptr,
+      encodingFactory);
+  streams.load();
+
+  const auto* firstNulls = arrayData.readSkippedNulls(30);
+  ASSERT_NE(firstNulls, nullptr);
+  for (vector_size_t row = 0; row < 30; ++row) {
+    EXPECT_EQ(bits::isBitNull(firstNulls, row), row % 3 == 0) << "row " << row;
+  }
+  const auto* secondNulls = arrayData.readSkippedNulls(10);
+  EXPECT_EQ(secondNulls, firstNulls);
+  for (vector_size_t row = 0; row < 10; ++row) {
+    EXPECT_EQ(bits::isBitNull(secondNulls, row), (30 + row) % 3 == 0)
+        << "row " << (30 + row);
+  }
+
+  // A row column without null rows has no nulls stream.
+  EXPECT_EQ(rowData.readSkippedNulls(kNumRows), nullptr);
+}
+
 // Reads the elements of an array column through one scalar decoder across
 // stripes. A stripe whose arrays are all empty has no elements stream, so
 // rebindScalarDecoder() fails there, and the next stripe rebinds the decoder.
@@ -354,6 +403,68 @@ TEST_F(NimbleDataTest, rebindScalarDecoder) {
     }
   }
 }
+
+// Builds the params of an array column and of its elements. Both refer to the
+// types of the file schema, so building them changes no reference count.
+TEST_F(NimbleDataTest, paramsReferToSchemaTypes) {
+  const auto readerBase = makeReaderBase(
+      test::createNimbleFile(
+          *rootPool(),
+          makeRowVector({makeArrayVector<int32_t>({{1, 2}, {3}})})));
+  const auto& arrayType = readerBase->nimbleSchema()->asRow().childAt(0);
+  const auto& elementsType = arrayType->asArray().elements();
+  const auto arrayUseCount = arrayType.use_count();
+  const auto elementsUseCount = elementsType.use_count();
+  const EncodingFactory encodingFactory;
+  StripeStreams streams(readerBase);
+  streams.setStripe(0);
+  dwio::common::SplitStats splitStats{dwio::common::FileFormat::NIMBLE};
+  NimbleParams params(
+      *pool(),
+      splitStats,
+      arrayType,
+      streams,
+      /*rowSizeTracker=*/nullptr,
+      encodingFactory);
+  const auto childParams = params.makeChildParams(elementsType);
+  EXPECT_EQ(&params.nimbleType(), &arrayType);
+  EXPECT_EQ(&childParams.nimbleType(), &elementsType);
+  EXPECT_EQ(arrayType.use_count(), arrayUseCount);
+  EXPECT_EQ(elementsType.use_count(), elementsUseCount);
+}
+
+template <typename T>
+concept CanMakeChildParams = requires(NimbleParams& params, T&& type) {
+  params.makeChildParams(std::forward<T>(type));
+};
+
+// The params refer to their type, so they reject a temporary one.
+static_assert(!std::is_constructible_v<
+              NimbleParams,
+              memory::MemoryPool&,
+              dwio::common::SplitStats&,
+              std::shared_ptr<const Type>,
+              StripeStreams&,
+              RowSizeTracker*,
+              const EncodingFactory&>);
+static_assert(!std::is_constructible_v<
+              NimbleParams,
+              memory::MemoryPool&,
+              dwio::common::SplitStats&,
+              const std::shared_ptr<const ArrayType>&,
+              StripeStreams&,
+              RowSizeTracker*,
+              const EncodingFactory&>);
+static_assert(std::is_constructible_v<
+              NimbleParams,
+              memory::MemoryPool&,
+              dwio::common::SplitStats&,
+              const std::shared_ptr<const Type>&,
+              StripeStreams&,
+              RowSizeTracker*,
+              const EncodingFactory&>);
+static_assert(!CanMakeChildParams<std::shared_ptr<const Type>>);
+static_assert(CanMakeChildParams<const std::shared_ptr<const Type>&>);
 
 // ----- TrackedColumnLoader tests (exercised through lazy-loaded struct
 // columns) -----
@@ -425,6 +536,53 @@ TEST_F(NimbleDataTest, lazyArrayField) {
   auto result = BaseVector::create(input->type(), 0, pool());
   ASSERT_EQ(readers.rowReader->next(50, result), 50);
   result->validate();
+}
+
+TEST_F(NimbleDataTest, lazyPrunedAndReorderedFields) {
+  constexpr vector_size_t kSize = 50;
+  const auto tenure = makeFlatIdentityVector<int64_t>(kSize);
+  const auto users = makeMapVector<int32_t, int64_t>(
+      kSize,
+      [](auto row) { return row % 5; },
+      [](auto i) { return i; },
+      [](auto i) { return i * 10; });
+  const auto input = makeRowVector({makeRowVector(
+      {"tenure", "unused", "users"},
+      {tenure, makeFlatIdentityVector<int32_t>(kSize), users},
+      nullEvery(3))});
+  const auto expected = makeRowVector({makeRowVector(
+      {"users", "added", "tenure"},
+      {users, makeConstant<int64_t>(std::nullopt, kSize), tenure},
+      nullEvery(3))});
+  const auto file = test::createNimbleFile(*rootPool(), input);
+
+  for (const bool trackRowSize : {false, true}) {
+    SCOPED_TRACE(trackRowSize);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    scanSpec->childByName("c0")->childByName("added")->setConstantValue(
+        makeConstant<int64_t>(std::nullopt, 1));
+    auto readers = makeReaders(expected, file, scanSpec, trackRowSize);
+    auto result = BaseVector::create(expected->type(), 0, pool());
+    vector_size_t offset = 0;
+    while (offset < kSize) {
+      const auto estimatedRowSize = readers.rowReader->estimatedRowSize();
+      ASSERT_TRUE(estimatedRowSize.has_value());
+      EXPECT_GT(*estimatedRowSize, 0);
+      const auto numScanned = readers.rowReader->next(11, result);
+      ASSERT_GT(numScanned, 0);
+      ASSERT_EQ(numScanned, result->size());
+      result->validate();
+      for (vector_size_t i = 0; i < result->size(); ++i) {
+        ASSERT_TRUE(result->equalValueAt(expected.get(), i, offset + i))
+            << "Mismatch at row " << offset + i;
+      }
+      offset += result->size();
+    }
+    EXPECT_EQ(offset, kSize);
+    EXPECT_EQ(0, readers.rowReader->next(1, result));
+    EXPECT_FALSE(readers.rowReader->estimatedRowSize().has_value());
+  }
 }
 
 // Verify estimatedRowSize() returns a value and that the full read pipeline

@@ -14,14 +14,34 @@
  * limitations under the License.
  */
 
+#include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
 #include <iostream>
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/experimental/wave/exec/Wave.h"
 
 DEFINE_int32(
+    max_streams_per_driver,
+    4,
+    "Number of parallel Cuda streams per CPU thread");
+
+DEFINE_int32(
     wave_max_reader_batch_rows,
     80 * 1024,
     "Max batch for Wave table scan");
+
+DEFINE_int32(
+    wave_block_per_row_elements,
+    2048,
+    "A row given up on by a variable length function gets a thread block if "
+    "its work (elements times the cost of an element) is at least this, else "
+    "a warp unless few rows gave up");
+
+DEFINE_int64(
+    wave_accumulator_arena_bytes,
+    16 << 20,
+    "Minimum size of an installment of space for accumulators that allocate, "
+    "e.g. array_agg");
 
 namespace facebook::velox::wave {
 
@@ -231,6 +251,21 @@ AdvanceResult AbstractAggregation::canAdvance(
     // There is no state if there has been no launch. Not continuable.
     return {};
   }
+  if (gridState->numDistinct && isResettableSink()) {
+    // The table is made with room for 'maxPartialRows' and does not grow, so
+    // a lane that found no room means it is full. The lanes continue at the
+    // lookup after the next pipeline has read the groups and the table is
+    // empty.
+    TR(&stream, "partial group by full");
+    stream.checkBlockStatuses();
+    stream.clearGridStatus<AggregateReturn>(instructionStatus);
+    return {
+        .numRows = stream.numRows(),
+        .continueLabel = continueLabel,
+        .isRetry = true,
+        .reason = state,
+        .sinkFull = true};
+  }
   if (gridState->numDistinct) {
     TR(&stream, fmt::format("agg need retry: card={}", gridState->numDistinct));
     stream.checkBlockStatuses();
@@ -246,6 +281,22 @@ AdvanceResult AbstractAggregation::canAdvance(
         .reason = state};
   }
   return {};
+}
+
+AdvanceResult AbstractAggregation::finish(
+    WaveStream& /*stream*/,
+    OperatorState* state) const {
+  if (!isResettableSink() || state == nullptr) {
+    return {};
+  }
+  auto* aggState = state->as<AggregateOperatorState>();
+  if (aggState->inputFinished) {
+    return {};
+  }
+  // The groups go to the next pipeline like when the table is full. There is
+  // nothing to continue after that.
+  aggState->inputFinished = true;
+  return {.isRetry = true, .reason = state, .sinkFull = true};
 }
 
 std::function<std::shared_ptr<OperatorState>(WaveStream& stream)>
@@ -293,8 +344,9 @@ int32_t makeResultRows(
     uint64_t* bits = reinterpret_cast<uint64_t*>(range.base);
     auto firstRowOffset = range.firstRowOffset;
     uint32_t offset = startRow * rowSize + firstRowOffset;
-    uint32_t limit = range.rowOffset - rowSize;
-    for (; offset <= limit; offset += rowSize, ++startRow) {
+    // A range with no rows has 'rowOffset' at the free row bits, which may be
+    // less than 'rowSize'.
+    for (; offset + rowSize <= range.rowOffset; offset += rowSize, ++startRow) {
       if (bits::isBitSet(bits, startRow)) {
         continue;
       }
@@ -329,16 +381,28 @@ AdvanceResult AbstractReadAggregation::canAdvance(
     OperatorState* state,
     int32_t instructionIdx) const {
   AdvanceResult result;
+  if (state == nullptr) {
+    // A partial group by of a WaveDriver that has had no input.
+    return result;
+  }
   auto* aggState = reinterpret_cast<AggregateOperatorState*>(state);
   int32_t batchSize = FLAGS_wave_max_reader_batch_rows;
   int32_t rowSize = aggState->rowSize;
   std::lock_guard<std::mutex> l(aggState->mutex);
   if (aggState->isGrouped) {
     auto maxReadStreams = aggState->maxReadStreams;
-    auto streamIdx = stream.streamIdx();
-    if (streamIdx >= maxReadStreams) {
+    // The row arrays on device are indexed by the stream number, which is
+    // unique across WaveDrivers. A partial group by is read by the first
+    // streams of its WaveDriver, which are numbered from driverId *
+    // max_streams_per_driver.
+    const auto streamIdx = stream.streamIdx();
+    const auto readerIdx = aggregation->state->isDriverLocal
+        ? streamIdx % FLAGS_max_streams_per_driver
+        : streamIdx;
+    if (readerIdx >= maxReadStreams) {
       return result;
     }
+    const int32_t numRowArrays = streamIdx - readerIdx + maxReadStreams;
     auto deviceStream = WaveStream::streamFromReserve();
     // On first continue set up the device side row ranges.
     if (aggState->isNew) {
@@ -350,19 +414,23 @@ AdvanceResult AbstractReadAggregation::canAdvance(
       auto [r, b] = countResultRows(aggState->ranges, rowSize);
       aggState->numRows = r;
       aggState->bytes = b;
-      aggState->resultRowPointers =
-          aggState->arena->allocate<int64_t*>(maxReadStreams);
+      // A partial group by is read again after each reset. The per-stream
+      // row arrays from the previous read are reused.
+      if (!aggState->resultRowPointers) {
+        aggState->resultRowPointers =
+            aggState->arena->allocate<int64_t*>(numRowArrays);
+        deviceStream->memset(
+            aggState->resultRowPointers->as<char>(),
+            0,
+            numRowArrays * sizeof(void*));
+        aggState->resultRows.resize(numRowArrays);
+        aggState->temp =
+            getSmallTransferArena().allocate<int64_t*>(batchSize + 1);
+      }
       auto* head = aggState->hostHead();
-      head->numReadStreams = maxReadStreams;
+      head->numReadStreams = numRowArrays;
       head->resultRowPointers = aggState->resultRowPointers->as<uintptr_t*>();
-      aggState->resultRows.resize(maxReadStreams);
-      deviceStream->memset(
-          aggState->resultRowPointers->as<char>(),
-          0,
-          maxReadStreams * sizeof(void*));
       aggState->headerToDevice(*deviceStream);
-      aggState->temp =
-          getSmallTransferArena().allocate<int64_t*>(batchSize + 1);
     }
     int64_t* tempPtr;
     if (!aggState->resultRows[streamIdx]) {
@@ -430,10 +498,8 @@ void AbstractHashJoinExpand::reserveState(InstructionStatus& state) {
   // 8 bytes per grid.
   status.gridState = state.gridState;
   state.gridState += 8;
-  // 8 bytes per lane. 8 for the next
-  // row pointer to look at.
   status.blockState = state.blockState;
-  state.blockState += kBlockSize * 8;
+  state.blockState += sizeof(HashJoinExpandBlockStatus);
 }
 
 exec::BlockingReason AbstractHashJoinExpand::isBlocked(
@@ -525,6 +591,280 @@ void resupplyJoinTable(
   WaveStream::releaseStream(std::move(deviceStream));
 }
 
+namespace {
+std::atomic<int64_t> accumulatorInstallmentCounter{0};
+
+// Adds an installment to the AccumulatorArena of the group by of 'inst' if a
+// kernel ran out of space in it. Several streams may ask, the first one adds
+// the space for all.
+void restockAccumulators(
+    WaveStream& stream,
+    const std::vector<WaveStream*>& /*otherStreams*/,
+    AbstractInstruction& inst) {
+  auto& space = inst.as<AbstractAccumulatorSpace>();
+  auto* state =
+      stream.operatorState(space.state->id)->as<AggregateOperatorState>();
+  auto deviceStream = WaveStream::streamFromReserve();
+  state->headerToHost(*deviceStream);
+  auto& arena = state->hostHead()->accumulatorArena;
+  if (arena.bytesNeeded == 0) {
+    WaveStream::releaseStream(std::move(deviceStream));
+    return;
+  }
+  const int64_t size = std::max<int64_t>(
+      {FLAGS_wave_accumulator_arena_bytes,
+       2 * arena.capacity,
+       2 * static_cast<int64_t>(arena.bytesNeeded)});
+  auto buffer = state->arena->allocate<char>(size);
+  state->buffers.push_back(buffer);
+  TR(&stream,
+     fmt::format(
+         "accumulator arena: capacity={} needed={} new={}\n",
+         arena.capacity,
+         arena.bytesNeeded,
+         size));
+  arena = AccumulatorArena{
+      .base = buffer->as<char>(),
+      .capacity = size,
+      .fill = 0,
+      .bytesNeeded = 0};
+  state->headerToDevice(*deviceStream);
+  deviceStream->wait();
+  WaveStream::releaseStream(std::move(deviceStream));
+  ++accumulatorInstallmentCounter;
+}
+} // namespace
+
+int64_t numAccumulatorInstallments() {
+  return accumulatorInstallmentCounter;
+}
+
+void AbstractAccumulatorSpace::reserveState(InstructionStatus& reservedState) {
+  instructionStatus = reservedState;
+  reservedState.gridState += sizeof(AccumulatorReturn);
+}
+
+AdvanceResult AbstractAccumulatorSpace::canAdvance(
+    WaveStream& stream,
+    LaunchControl* /*control*/,
+    OperatorState* /*state*/,
+    int32_t /*instructionIdx*/) const {
+  if (!needsRetry(stream)) {
+    return {};
+  }
+  stream.clearGridStatus<AccumulatorReturn>(instructionStatus);
+  TR(&stream, fmt::format("accumulator retry label={}", continueLabel));
+  // The arena is shared by the Drivers of the group by, or by the streams of
+  // a WaveDriver for a partial group by. These stop while one adds space.
+  return {
+      .numRows = stream.numRows(),
+      .continueLabel = continueLabel,
+      .isRetry = true,
+      .syncDrivers = !state->isDriverLocal,
+      .syncStreams = state->isDriverLocal,
+      .updateStatus = restockAccumulators,
+      .reason = stream.operatorState(state->id)};
+}
+
+bool AbstractAccumulatorSpace::needsRetry(WaveStream& stream) const {
+  auto* gridState = stream.gridStatus<AccumulatorReturn>(instructionStatus);
+  return gridState && gridState->needSpace != 0;
+}
+
+std::string AbstractAccumulatorSpace::toString() const {
+  return fmt::format("AbstractAccumulatorSpace label={}", continueLabel);
+}
+
+namespace {
+folly::Synchronized<folly::F14FastMap<int32_t, std::string>>& kernelMessages() {
+  static folly::Synchronized<folly::F14FastMap<int32_t, std::string>> messages;
+  return messages;
+}
+} // namespace
+
+void registerKernelMessage(int32_t key, std::string message) {
+  auto messages = kernelMessages().wlock();
+  auto it = messages->find(key);
+  VELOX_CHECK(
+      it == messages->end() || it->second == message,
+      "Duplicate message registration for key {}",
+      key);
+  (*messages)[key] = std::move(message);
+}
+
+std::string kernelMessage(int32_t key) {
+  auto messages = kernelMessages().rlock();
+  auto it = messages->find(key);
+  if (it == messages->end()) {
+    return fmt::format("No message for code {}", key);
+  }
+  return it->second;
+}
+
+namespace {
+std::atomic<int64_t> varlenRetryCounter{0};
+std::atomic<int64_t> varlenGiveUpCounter{0};
+std::atomic<int64_t> varlenBlockPerRowCounter{0};
+std::atomic<int64_t> varlenWarpPerRowCounter{0};
+} // namespace
+
+int64_t numVarlenBlockPerRowRows() {
+  return varlenBlockPerRowCounter;
+}
+
+int64_t numVarlenWarpPerRowRows() {
+  return varlenWarpPerRowCounter;
+}
+
+int64_t numVarlenRetries() {
+  return varlenRetryCounter;
+}
+
+int64_t numVarlenGiveUpKernels() {
+  return varlenGiveUpCounter;
+}
+
+int64_t numVarlenUnitsAllocated() {
+  return WaveVector::numVarlenUnitsAllocated();
+}
+
+int64_t numVarlenInstallments() {
+  return WaveVector::numVarlenInstallments();
+}
+
+namespace {
+// Returns true if a row given up on with 'work' gets a thread block, false
+// for a warp. 'fewRows' is true if the rows given up on in the launch would
+// leave most of the GPU idle with a warp each.
+bool isBlockPerRow(int64_t work, bool fewRows) {
+  constexpr int64_t kMinBlockWork = 4 * 32;
+  return work >= FLAGS_wave_block_per_row_elements ||
+      (fewRows && work >= kMinBlockWork);
+}
+
+// Runs the parallel kernel of 'inst' for the rows given up on in
+// 'allocator'. Each row gets a thread block or a warp by its work, see
+// isBlockPerRow(). Returns after the kernel is complete. Throws if the kernel
+// raised an error.
+void runGiveUps(
+    const AbstractVarlen& inst,
+    WaveStream& stream,
+    Executable& exe,
+    LaunchControl* control,
+    VarlenAllocator& allocator) {
+  VELOX_CHECK_GE(
+      inst.parallelEntryPoint,
+      0,
+      "Rows given up on but no parallel kernel: {}",
+      inst.toString());
+  VELOX_CHECK_NOT_NULL(control);
+  const int32_t numRows = allocator.numGiveUp;
+  auto* device = currentDevice();
+  const int64_t residentThreads =
+      static_cast<int64_t>(device->numSM) * device->maxThreadsPerSM;
+  const bool fewRows = static_cast<int64_t>(numRows) * 32 < residentThreads / 2;
+  std::vector<int32_t> blockRows;
+  std::vector<int32_t> warpRows;
+  for (auto i = 0; i < numRows; ++i) {
+    (isBlockPerRow(allocator.giveUpWork[i], fewRows) ? blockRows : warpRows)
+        .push_back(allocator.giveUpRows[i]);
+  }
+  varlenBlockPerRowCounter += static_cast<int64_t>(blockRows.size());
+  varlenWarpPerRowCounter += static_cast<int64_t>(warpRows.size());
+  constexpr int32_t kWarpsPerBlock = kBlockSize / 32;
+  const auto numWarpBlocks =
+      static_cast<int32_t>(bits::roundUp(warpRows.size(), kWarpsPerBlock)) /
+      kWarpsPerBlock;
+  const auto numBlocks = static_cast<int32_t>(blockRows.size()) + numWarpBlocks;
+  auto buffer = stream.arena().allocate<char>(
+      sizeof(int32_t) * numRows + sizeof(VarlenDispatch) * numBlocks + 8);
+  auto* rows = buffer->as<int32_t>();
+  std::copy(blockRows.begin(), blockRows.end(), rows);
+  std::copy(warpRows.begin(), warpRows.end(), rows + blockRows.size());
+  auto* dispatch = reinterpret_cast<VarlenDispatch*>(
+      buffer->as<char>() + bits::roundUp(sizeof(int32_t) * numRows, 8));
+  for (auto i = 0; i < blockRows.size(); ++i) {
+    dispatch[i] = {.first = i, .count = 1, .blockPerRow = 1, .pad = 0};
+  }
+  for (auto i = 0; i < numWarpBlocks; ++i) {
+    const auto first =
+        static_cast<int32_t>(blockRows.size()) + i * kWarpsPerBlock;
+    dispatch[blockRows.size() + i] = {
+        .first = first,
+        .count = std::min(kWarpsPerBlock, numRows - first),
+        .blockPerRow = 0,
+        .pad = 0};
+  }
+  VarlenParallelParams params{
+      *control->toHost(control->params.operands), rows, dispatch};
+  void* args[] = {&params};
+  auto deviceStream = WaveStream::streamFromReserve();
+  VELOX_CHECK_NOT_NULL(exe.programShared);
+  exe.programShared->kernel()->launch(
+      inst.parallelEntryPoint,
+      numBlocks,
+      kBlockSize,
+      0,
+      deviceStream.get(),
+      args);
+  deviceStream->wait();
+  WaveStream::releaseStream(std::move(deviceStream));
+  stream.stats().numKernels++;
+  if (allocator.giveUpError != 0) {
+    VELOX_USER_FAIL(kernelMessage(
+        static_cast<int32_t>(allocator.giveUpError & 0xffffffff)));
+  }
+}
+} // namespace
+
+bool AbstractVarlen::needsRetry(WaveStream& stream) const {
+  auto* exe = stream.executableByInstruction(this);
+  if (!exe) {
+    return false;
+  }
+  auto* vector = exe->operandVector(result->id);
+  return vector && vector->varlenNeedsRetry();
+}
+
+AdvanceResult AbstractVarlen::canAdvance(
+    WaveStream& stream,
+    LaunchControl* control,
+    OperatorState* /*state*/,
+    int32_t /*instructionIdx*/) const {
+  auto* exe = stream.executableByInstruction(this);
+  if (!exe) {
+    return {};
+  }
+  auto* vector = exe->operandVector(result->id);
+  if (!vector || !vector->varlen()) {
+    return {};
+  }
+  auto& allocator = *vector->varlen();
+  vector->countVarlenUnits();
+  if (!vector->varlenNeedsRetry()) {
+    return {};
+  }
+  ++varlenRetryCounter;
+  if (allocator.numGiveUp > 0) {
+    ++varlenGiveUpCounter;
+    runGiveUps(*this, stream, *exe, control, allocator);
+    allocator.numGiveUp = 0;
+    allocator.giveUpElements = 0;
+    vector->countVarlenUnits();
+  }
+  vector->growVarlen();
+  vector->clearVarlenOutcome();
+  return {
+      .numRows = stream.numRows(),
+      .continueLabel = continueLabel,
+      .isRetry = true};
+}
+
+std::string AbstractVarlen::toString() const {
+  return fmt::format(
+      "AbstractVarlen result={} label={}", result->toString(), continueLabel);
+}
+
 AdvanceResult AbstractHashBuild::canAdvance(
     WaveStream& stream,
     LaunchControl* control,
@@ -559,8 +899,20 @@ int32_t allocatedRowBytes(const AllocationRange& range) {
 void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   auto deviceStream = WaveStream::streamFromReserve();
   auto stateId = state->id;
-  auto state = std::dynamic_pointer_cast<HashTableHolder>(
-      stream.operatorStateShared(stateId));
+  std::shared_ptr<HashTableHolder> state;
+  {
+    auto* states = stream.taskStateMap();
+    std::lock_guard<std::mutex> statesLock(states->mutex);
+    const auto entry = states->states.find(stateId);
+    if (entry != states->states.end()) {
+      state = std::dynamic_pointer_cast<HashTableHolder>(entry->second);
+    } else {
+      // The build side had no rows, so no launch made the table.
+      state = std::dynamic_pointer_cast<HashTableHolder>(
+          stateCreateFunction()(stream));
+      states->states.emplace(stateId, state);
+    }
+  }
   state->headerToHost(*deviceStream);
   auto* hashTable = state->hostTable();
   allocatorsToRanges(state.get());

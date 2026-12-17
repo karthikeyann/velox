@@ -36,6 +36,7 @@ DECLARE_bool(wave_timing);
 DECLARE_bool(wave_transfer_timing);
 DECLARE_bool(wave_trace_stream);
 DECLARE_bool(wave_check_executables);
+DECLARE_bool(wave_check_launches);
 
 namespace facebook::velox::wave {
 
@@ -278,6 +279,12 @@ struct OperatorState {
   /// to page boundary.
   virtual void* devicePtr() const = 0;
 
+  /// Empties a resettable sink after its contents are consumed, see
+  /// AdvanceResult::sinkFull. No kernel may use the state.
+  virtual void resetSink() {
+    VELOX_UNSUPPORTED("State is not a resettable sink");
+  }
+
   int32_t id;
 
   // Arena holding all memory for the resource if the resource is shared between
@@ -330,7 +337,21 @@ struct AggregateOperatorState : public OperatorState {
     return deviceHead;
   }
 
+  /// Empties a partial group by after its rows are read: clears the table,
+  /// the row allocator and the accumulator space, and restarts the reading.
+  /// Results of the read must no longer be referenced, e.g. array_agg results
+  /// point to the accumulator space.
+  void resetSink() override;
+
   bool isGrouped{false};
+
+  /// The row memory of a partial group by. The rows are allocated from it
+  /// again after resetSink().
+  WaveBufferPtr partialRows;
+
+  /// True after finish() has flushed a partial group by at the end of its
+  /// input.
+  bool inputFinished{false};
   int32_t rowSize;
   int32_t maxReadStreams{1};
 
@@ -522,8 +543,10 @@ struct ProgramState {
   /// the return indicates the instruction is not fully processed.
   int32_t instructionIdx;
 
-  // True if the state is shared across all streams, e.g. hash join build side.
-  bool isGlobal{true};
+  /// True if each WaveDriver has its own copy of the state, e.g. a partial
+  /// group by. If false, the state is shared by all WaveDrivers of the Task
+  /// pipeline, e.g. a hash join build side.
+  bool isDriverLocal{false};
   ///
 
   /// If non-0, size of device memory scratch area per TB.
@@ -647,6 +670,21 @@ class Program : public std::enable_shared_from_this<Program> {
     label_ = label_ + " " + label;
   }
 
+  /// Keeps the name and source of the kernel to report a launch that fails,
+  /// see FLAGS_wave_check_launches.
+  void setKernelSource(std::string name, std::string source) {
+    kernelName_ = std::move(name);
+    kernelSource_ = std::move(source);
+  }
+
+  const std::string& kernelName() const {
+    return kernelName_;
+  }
+
+  const std::string& kernelSource() const {
+    return kernelSource_;
+  }
+
   /// Fills 'ptrs' with device side global/stream states. Creates the states if
   /// necessary.
   void getOperatorStates(WaveStream& stream, std::vector<void*>& ptrs);
@@ -672,6 +710,10 @@ class Program : public std::enable_shared_from_this<Program> {
   /// 'control'.
   AdvanceResult
   canAdvance(WaveStream& stream, LaunchControl* control, int32_t programIdx);
+
+  /// Calls finish() on the instructions from last to first and returns the
+  /// first non-empty result. See AbstractInstruction::finish().
+  AdvanceResult finish(WaveStream& stream, int32_t programIdx);
 
   /// True if last non-return instruction is a sink, e.g. build, repartition. No
   /// output vectors, synced on 'hostReturnEvent_'.
@@ -753,6 +795,10 @@ class Program : public std::enable_shared_from_this<Program> {
 
   std::string label_;
 
+  // Set with FLAGS_wave_check_launches, see setKernelSource().
+  std::string kernelName_;
+  std::string kernelSource_;
+
   // Serializes 'prepared_'. Access on WaveStrea, is single threaded but sharing
   // Programs across WaveDrivers makes sense, so make the preallocated resource
   // thread safe.
@@ -805,12 +851,14 @@ class WaveStream {
       GpuArena& deviceArena,
       const std::vector<std::unique_ptr<AbstractOperand>>* operands,
       OperatorStateMap* stateMap,
+      OperatorStateMap* driverStateMap,
       InstructionStatus state,
       int16_t streamIdx)
       : arena_(std::move(arena)),
         deviceArena_(deviceArena),
         operands_(operands),
         taskStateMap_(stateMap),
+        driverStateMap_(driverStateMap),
         instructionStatus_(state),
         streamIdx_(streamIdx) {
     operandNullable_.resize(operands_->size(), true);
@@ -1052,17 +1100,6 @@ class WaveStream {
       Program* program,
       int32_t numRows);
 
-  /// True if ends with a resettable sink like partial aggregation and the sink
-  /// is full.
-  bool isSinkFull() const {
-    return false;
-  }
-
-  /// Clears the state in final sink, e.g. partial agregation. The
-  /// stream can be continuable at this point and the new sink state
-  /// will get the data not produced so far.
-  void resetSink() {}
-
   // Releases and clears streams and events. Done at destruction or
   // before reuse. All device side activity is expected to be
   // complete. Resets conditional nullability info.
@@ -1088,6 +1125,7 @@ class WaveStream {
 
   /// Returns the grid level return status for instruction with 'status' or
   /// nullptr if no status in place.
+
   template <typename T>
   T* gridStatus(const InstructionStatus& status) {
     if (!hostBlockStatus_) {
@@ -1128,6 +1166,18 @@ class WaveStream {
   /// Integrity check for Executables in 'this'.
   void checkExecutables() const;
 
+  /// Returns the stream's flag that a variable length call ran out of space
+  /// or gave up, see KernelParams::retryPending. In unified memory.
+  int32_t* retryPending();
+
+  /// Clears the flag of retryPending() and restarts the launch sequence.
+  /// Called before launching a wave.
+  void clearRetryPending();
+
+  /// Returns the indices array for 'wrap' allocated by another installed
+  /// Executable, or nullptr if there is none.
+  int32_t** FOLLY_NULLABLE sharedWrapArray(const Executable& exe, int32_t wrap);
+
   /// Integrity check for error codes and row counts in host/device side
   /// statuses.
   void checkBlockStatuses() const;
@@ -1138,6 +1188,11 @@ class WaveStream {
   /// Returns the Executable associated with 'this' whose Program contains
   /// 'instruction'. nullptr if not found.
   Executable* executableByInstruction(const AbstractInstruction* instruction);
+
+  /// States of the WaveDriver of 'this', see ProgramState::isDriverLocal.
+  OperatorStateMap* driverStateMap() const {
+    return driverStateMap_;
+  }
 
   OperatorStateMap* taskStateMap() const {
     return taskStateMap_;
@@ -1192,8 +1247,8 @@ class WaveStream {
   // Task-wide states like join hash tables.
   OperatorStateMap* taskStateMap_;
 
-  // Stream level states like small partial aggregates.
-  OperatorStateMap streamStateMap_;
+  // States of the WaveDriver, like a partial group by.
+  OperatorStateMap* driverStateMap_;
 
   // Space reserved for per-instruction return state above BlockStatus array.
   InstructionStatus instructionStatus_;
@@ -1257,6 +1312,22 @@ class WaveStream {
   // Host side copy of BlockStatus.
   WaveBufferPtr hostBlockStatus_;
 
+  // True while filling the operands of a launch that retries lanes of the
+  // previous launch. Variable length results then keep their state.
+  bool isRetryLaunch_{false};
+
+  // Unified memory for retryPending().
+  WaveBufferPtr retryPending_;
+
+  // Sequence number of the last launch in the current wave.
+  int32_t launchSeq_{0};
+
+  // The indices array for each wrap, by the Executable that allocated it.
+  // Executables with an output or local wrapped at the same wrap and no input
+  // with it share the array, so that a filter in a later kernel wraps
+  // operands of earlier kernels too.
+  folly::F14FastMap<int32_t, std::pair<Executable*, int32_t**>> wrapArrays_;
+
   // Time when host side activity last started on 'this'.
   WaveTime start_;
 
@@ -1312,6 +1383,13 @@ struct LaunchControl {
         reinterpret_cast<char*>(hostAddress) + deviceOffset());
   }
 
+  /// Returns the address in 'hostData' for 'deviceAddress' in 'deviceData'.
+  template <typename T>
+  T* toHost(T* deviceAddress) const {
+    return reinterpret_cast<T*>(
+        reinterpret_cast<char*>(deviceAddress) - deviceOffset());
+  }
+
   /// Difference of the start of 'deviceData' and the start of 'hostData'.
   int64_t deviceOffset() const {
     return reinterpret_cast<int64_t>(deviceData->as<char>()) -
@@ -1347,6 +1425,11 @@ struct LaunchControl {
 
   /// Continue info for each Program in the launch.
   std::vector<ProgramLaunch> programInfo;
+
+  /// For a retry of variable length calls in a multibox kernel, true for
+  /// each box (branch) that has rows to retry. Boxes without return at once.
+  /// Empty if all boxes run.
+  std::vector<bool> retryBranches;
 };
 
 } // namespace facebook::velox::wave

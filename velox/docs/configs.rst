@@ -191,6 +191,11 @@ Generic Configuration
      - integer
      - 1000
      - The minimum number of table rows that can trigger the parallel hash join table build.
+   * - nested_loop_join_finish_early_on_empty_build
+     - bool
+     - false
+     - If true, an inner nested loop join with no build rows finishes without
+       reading its probe side.
    * - hash_probe_dynamic_filter_pushdown_enabled
      - bool
      - true
@@ -636,6 +641,10 @@ Spilling
      - false
      - Enable the prefix sort or fallback to timsort in spill. The prefix sort is faster than std::sort but requires the
        memory to build normalized prefix keys, which might have potential risk of running out of server memory.
+   * - spill_prefixsort_max_bytes
+     - integer
+     - 268435456
+     - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
    * - spiller_start_partition_bit
      - integer
      - 29
@@ -1629,6 +1638,16 @@ Spark-specific Configuration
        (via an intermediate string) for values that cannot be represented exactly by floating
        point arithmetic, aligning the result with Spark. Disabled by default due to the
        significant performance regression; users sensitive to precision loss can enable it.
+   * - spark.legacy_disable_map_key_normalization
+     - bool
+     - false
+     - If false, top-level ``REAL`` and ``DOUBLE`` map keys created by Spark map-building functions, including ``map``,
+       ``map_from_arrays``, ``map_from_entries``, and ``transform_keys``, are normalized before deduplication.
+       Specifically, ``-0.0`` is normalized to ``0.0``, and all NaN values are normalized to the canonical NaN.
+       ``map_from_entries`` always returns the normalized keys, and the other functions return them only for a map
+       that has a repeated key. If true, ``-0.0`` and ``0.0`` are distinct keys, and all NaN values are still one key.
+       The flag corresponds to Spark's ``spark.sql.legacy.disableMapKeyNormalization``. ``map_concat`` is not
+       covered: it uses the shared Presto implementation.
 
 Tracing
 --------

@@ -312,8 +312,7 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
       spec->getOrCreateChild("gate")->setFilter(
           std::make_unique<common::BigintRange>(1, 1, false));
     }
-    dwio::common::ReaderOptions options(pool_.get());
-    options.setScanSpec(spec);
+    dwio::common::ReaderOptions options(pool_.get(), spec);
     auto reader =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
             ->createReader(
@@ -322,7 +321,6 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
                     FileIoContext{.pool = pool_.get()}),
                 options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(spec);
     rowOptions.setRequestedType(type);
     rowOptions.setNimbleFsstDecodeRepeatedPayloads(cache);
     rowOptions.setNimblePreserveDictionaryEncoding(preserve);
@@ -680,15 +678,19 @@ void FsstReaderFuzzerTest::runCorruptedDecodedLengths() {
   EXPECT_GT(numRejected, 0);
 }
 
-TEST_P(FsstReaderFuzzerTest, corruptedDecodedLengths) {
-  if (GetParam()) {
-    GTEST_SKIP() << "A dictionary keeps the decoded lengths of its alphabet, "
-                    "which its rows do not follow.";
-  }
+// Restricts row-length corruption to FSST because dictionary decoded lengths
+// describe its alphabet, whose lengths do not follow the input rows.
+class FsstReaderFuzzerFsstOnlyTest : public FsstReaderFuzzerTest {};
+
+TEST_P(FsstReaderFuzzerFsstOnlyTest, corruptedDecodedLengths) {
   runCorruptedDecodedLengths();
 }
 
 INSTANTIATE_TEST_SUITE_P(FsstLayouts, FsstReaderFuzzerTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(
+    FsstLayouts,
+    FsstReaderFuzzerFsstOnlyTest,
+    ::testing::Values(false));
 
 } // namespace
 } // namespace facebook::nimble::test
