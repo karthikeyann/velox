@@ -16,6 +16,9 @@
 
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
+#include "velox/functions/prestosql/types/IPAddressType.h"
+#include "velox/functions/prestosql/types/TimeWithTimezoneType.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/vector/arrow/Abi.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -25,6 +28,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/device_buffer.hpp>
+
+#include <gmock/gmock.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::test;
@@ -545,6 +550,64 @@ TEST_F(InteropTest, unsupportedLogicalTypes) {
   EXPECT_TRUE(isTypeSupportedByCudf(INTERVAL_DAY_TIME()));
   EXPECT_EQ(
       veloxToCudfDataType(INTERVAL_DAY_TIME()).id(), cudf::type_id::INT64);
+}
+
+// A type with a custom comparison is held as its physical type. The operators
+// that only carry it are covered by
+// ToCudfSelectionTest.customComparisonColumnPassesThroughOnGpu.
+TEST_F(InteropTest, customComparisonTypeHeldAsPhysicalType) {
+  EXPECT_EQ(
+      veloxToCudfDataType(TIMESTAMP_WITH_TIME_ZONE()).id(),
+      cudf::type_id::INT64);
+  // cuDF has no 128-bit integer other than DECIMAL.
+  EXPECT_FALSE(isTypeSupportedByCudf(IPADDRESS()));
+}
+
+// A custom-comparison column read back from cuDF has its logical type and
+// compares as that type, with each value's bits unchanged.
+TEST_F(InteropTest, customComparisonTypeRoundTripKeepsLogicalType) {
+  const std::vector<int64_t> values{pack(1'000, 0), pack(1'000, 1'825)};
+  auto input = makeRowVector(
+      {"tz", "time_tz", "array_tz", "row_tz"},
+      {makeFlatVector<int64_t>(values, TIMESTAMP_WITH_TIME_ZONE()),
+       makeFlatVector<int64_t>(values, TIME_WITH_TIME_ZONE()),
+       makeArrayVector<int64_t>({values, {}}, TIMESTAMP_WITH_TIME_ZONE()),
+       makeRowVector(
+           {"tz"},
+           {makeFlatVector<int64_t>(values, TIMESTAMP_WITH_TIME_ZONE())})});
+  const auto rowType = asRowType(input->type());
+
+  auto stream = cudf::get_default_stream();
+  auto mr = cudf::get_current_device_resource_ref();
+  auto cudfTable =
+      cudf_velox::with_arrow::toCudfTable(input, pool_.get(), stream, mr);
+  auto result = cudf_velox::with_arrow::toVeloxColumn(
+      cudfTable->view(), pool_.get(), rowType, "", stream, mr);
+  stream.sync();
+  result->setType(rowType);
+
+  const auto expectLeaf = [&](const VectorPtr& leaf, const TypePtr& type) {
+    SCOPED_TRACE(type->toString());
+    EXPECT_EQ(*leaf->type(), *type);
+    EXPECT_TRUE(leaf->typeUsesCustomComparison());
+    const auto* flat = leaf->asFlatVector<int64_t>();
+    ASSERT_NE(flat, nullptr);
+    std::vector<int64_t> actual;
+    for (vector_size_t row = 0; row < flat->size(); ++row) {
+      actual.push_back(flat->valueAt(row));
+    }
+    EXPECT_THAT(actual, testing::ElementsAreArray(values));
+    // The two values are one instant in two zones.
+    EXPECT_TRUE(flat->equalValueAt(flat, 0, 1));
+  };
+  expectLeaf(result->childAt(0), TIMESTAMP_WITH_TIME_ZONE());
+  expectLeaf(result->childAt(1), TIME_WITH_TIME_ZONE());
+  expectLeaf(
+      result->childAt(2)->as<ArrayVector>()->elements(),
+      TIMESTAMP_WITH_TIME_ZONE());
+  expectLeaf(
+      result->childAt(3)->as<RowVector>()->childAt(0),
+      TIMESTAMP_WITH_TIME_ZONE());
 }
 
 } // namespace

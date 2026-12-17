@@ -163,7 +163,8 @@ GpuArgView toArgView(const cudf::column_view& column, bool isConstant) {
       static_cast<const void*>(column.head<uint8_t>()),
       column.null_mask(),
       column.offset(),
-      isConstant};
+      isConstant,
+      gpu_sfi::ticksPerSecond(column.type())};
 }
 
 // The physical value of a non-null constant as the bytes GpuConstantArgument
@@ -292,6 +293,12 @@ GpuSfiExpression::GpuSfiExpression(
 
 bool GpuSfiExpression::canEvaluate(const core::TypedExprPtr& expr) {
   return resolve(expr) != nullptr;
+}
+
+bool GpuSfiExpression::dependsOnSessionTimeZone(
+    const core::TypedExprPtr& expr) {
+  const auto* resolved = resolve(expr);
+  return resolved != nullptr && resolved->dependsOnSessionTimeZone;
 }
 
 std::shared_ptr<CudfExpression> GpuSfiExpression::create(
@@ -473,7 +480,15 @@ void registerGpuSfiEvaluator(int priority) {
          const core::QueryConfig& config) {
         return GpuSfiExpression::create(expr, row, pool, config);
       },
+      /*honorsSessionTimeZone=*/true,
       /*overwrite=*/false);
+}
+
+void registerGpuSfiSessionTimeZoneSensitivity() {
+  registerSessionTimeZoneSensitivity(
+      kGpuSfiEvaluatorName, [](const core::TypedExprPtr& expr) {
+        return GpuSfiExpression::dependsOnSessionTimeZone(expr);
+      });
 }
 
 } // namespace facebook::velox::cudf_velox

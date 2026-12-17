@@ -879,31 +879,55 @@ TEST_F(ToCudfSelectionTest, arrayAggOrderByFallsBack) {
   ASSERT_TRUE(wasDefaultHashAggregationUsed(cpuTask));
 }
 
-// array_agg over an element type cuDF cannot hold, a MAP or a type with a
-// custom comparison, runs on the CPU.
+// array_agg over an element type cuDF cannot hold, such as a MAP, runs on the
+// CPU.
 TEST_F(ToCudfSelectionTest, arrayAggUnsupportedElementTypeFallsBack) {
   auto keys = makeFlatVector<int64_t>({1, 2});
-  const std::vector<std::pair<std::string, VectorPtr>> columns{
-      {"m", makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}", "{2: 20}"})},
-      {"tz",
-       makeFlatVector<int64_t>(
-           {pack(0, 0), pack(1, 0)}, TIMESTAMP_WITH_TIME_ZONE())},
-  };
-  for (const auto& [name, column] : columns) {
-    SCOPED_TRACE(name);
-    auto plan = PlanBuilder()
-                    .values({makeRowVector({"k", name}, {keys, column})})
-                    .singleAggregation({"k"}, {"array_agg(" + name + ")"})
-                    .planNode();
-    // Each key has one row, so its array holds that row's value.
-    auto expected =
-        makeRowVector({"k", "a0"}, {keys, makeArrayVector({0, 1}, column)});
-    auto task = AssertQueryBuilder(plan)
+  auto column = makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}", "{2: 20}"});
+  auto plan = PlanBuilder()
+                  .values({makeRowVector({"k", "m"}, {keys, column})})
+                  .singleAggregation({"k"}, {"array_agg(m)"})
+                  .planNode();
+  // Each key has one row, so its array holds that row's value.
+  auto expected =
+      makeRowVector({"k", "a0"}, {keys, makeArrayVector({0, 1}, column)});
+  auto task = AssertQueryBuilder(plan)
+                  .config("cudf.enabled", true)
+                  .assertResults(expected);
+  ASSERT_FALSE(wasCudfAggregationUsed(task));
+  ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+}
+
+// array_agg collects TIMESTAMP WITH TIME ZONE values without comparing them, so
+// it runs on the GPU and keeps the zone of each value.
+TEST_F(ToCudfSelectionTest, arrayAggCustomComparisonElementTypeUsesCudf) {
+  const std::vector<int64_t> values{pack(0, 1'825), pack(1'000, 0)};
+  auto plan =
+      PlanBuilder()
+          .values({makeRowVector(
+              {"k", "tz"},
+              {makeFlatVector<int64_t>({1, 2}),
+               makeFlatVector<int64_t>(values, TIMESTAMP_WITH_TIME_ZONE())})})
+          .singleAggregation({"k"}, {"array_agg(tz)"})
+          .planNode();
+
+  std::shared_ptr<exec::Task> task;
+  auto result = AssertQueryBuilder(plan)
                     .config("cudf.enabled", true)
-                    .assertResults(expected);
-    ASSERT_FALSE(wasCudfAggregationUsed(task));
-    ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+                    .copyResults(pool(), task);
+  ASSERT_TRUE(wasCudfAggregationUsed(task));
+  ASSERT_FALSE(wasDefaultHashAggregationUsed(task));
+
+  // The type compares only the instants, so read the packed values directly.
+  const auto* elements = result->childAt(1)
+                             ->as<ArrayVector>()
+                             ->elements()
+                             ->as<SimpleVector<int64_t>>();
+  std::vector<int64_t> actual;
+  for (vector_size_t row = 0; row < elements->size(); ++row) {
+    actual.push_back(elements->valueAt(row));
   }
+  EXPECT_THAT(actual, testing::UnorderedElementsAreArray(values));
 }
 
 // Test mixed supported/unsupported should fall back
@@ -1103,6 +1127,116 @@ TEST_F(ToCudfSelectionTest, aggregationOverUnsupportedProjectionUsesCudf) {
             .countResults(task),
         2);
     expectMixedPlacement(task);
+  }
+}
+
+// A TIMESTAMP WITH TIME ZONE column that a FilterProject only carries keeps
+// the operator on the GPU; nothing compares its values.
+TEST_F(ToCudfSelectionTest, customComparisonColumnPassesThroughOnGpu) {
+  auto input = makeRowVector(
+      {"k", "tz"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<int64_t>(
+           {pack(0, 0), pack(1'000, 1'825), pack(2'000, 0)},
+           TIMESTAMP_WITH_TIME_ZONE())});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .filter("k > 1")
+                  .project({"k + 10 AS k10", "tz"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"k10", "tz"},
+      {makeFlatVector<int64_t>({12, 13}),
+       makeFlatVector<int64_t>(
+           {pack(1'000, 1'825), pack(2'000, 0)}, TIMESTAMP_WITH_TIME_ZONE())});
+
+  auto task = AssertQueryBuilder(plan)
+                  .config("cudf.enabled", true)
+                  .assertResults(expected);
+  EXPECT_TRUE(wasCudfFilterProjectUsed(task));
+  EXPECT_FALSE(wasDefaultFilterProjectUsed(task));
+}
+
+// A TIMESTAMP WITH TIME ZONE column that leaves the GPU compares by its UTC
+// value on the CPU: the same instant in two zones is one group.
+TEST_F(ToCudfSelectionTest, customComparisonColumnFromGpuGroupsOnCpu) {
+  auto input = makeRowVector(
+      {"tz", "id"},
+      {makeFlatVector<int64_t>(
+           {pack(1'000, 0), pack(1'000, 1'825)}, TIMESTAMP_WITH_TIME_ZONE()),
+       makeFlatVector<int64_t>({1, 2})});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .project({"tz", "id + 1 AS id1"})
+                  .singleAggregation({"tz"}, {"count(id1)"})
+                  .planNode();
+
+  std::shared_ptr<exec::Task> task;
+  auto result = AssertQueryBuilder(plan)
+                    .config("cudf.enabled", true)
+                    .copyResults(pool(), task);
+  EXPECT_TRUE(wasCudfFilterProjectUsed(task));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(task));
+  ASSERT_EQ(result->size(), 1);
+  EXPECT_EQ(result->childAt(1)->as<SimpleVector<int64_t>>()->valueAt(0), 2);
+}
+
+// An operator that compares only BIGINT keys keeps a TIMESTAMP WITH TIME ZONE
+// payload column on the GPU, with the zone of each value.
+TEST_F(ToCudfSelectionTest, customComparisonPayloadOfKeyedOperatorsUsesCudf) {
+  const std::vector<int64_t> values{
+      pack(1'000, 0), pack(1'000, 1'825), pack(2'000, 0)};
+  auto data = makeRowVector(
+      {"g", "id", "k"},
+      {makeFlatVector<int64_t>({1, 1, 2}),
+       makeFlatVector<int64_t>({3, 2, 1}),
+       makeFlatVector<int64_t>(values, TIMESTAMP_WITH_TIME_ZONE())});
+  auto build = makeRowVector({"u_g"}, {makeFlatVector<int64_t>({1, 2})});
+
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto source = [&]() { return PlanBuilder(idGenerator).values({data}); };
+  const std::vector<std::pair<std::string, core::PlanNodePtr>> plans{
+      {"CudfOrderBy", source().orderBy({"id"}, false).planNode()},
+      {"CudfTopN", source().topN({"id"}, 3, false).planNode()},
+      {"CudfHashJoinProbe",
+       source()
+           .hashJoin(
+               {"g"},
+               {"u_g"},
+               PlanBuilder(idGenerator).values({build}).planNode(),
+               "",
+               {"g", "id", "k"})
+           .planNode()},
+      {"CudfMarkDistinct", source().markDistinct("m", {"g"}).planNode()},
+      {"CudfTopNRowNumber",
+       source().topNRowNumber({"g"}, {"id"}, 3, false).planNode()},
+      {"CudfLocalPartition", source().localPartition({"g"}).planNode()},
+  };
+
+  for (const auto& [cudfOperator, plan] : plans) {
+    SCOPED_TRACE(cudfOperator);
+    std::shared_ptr<exec::Task> task;
+    auto result = AssertQueryBuilder(plan)
+                      .config("cudf.enabled", true)
+                      .maxDrivers(2)
+                      .copyResults(pool(), task);
+
+    bool usedCudf{false};
+    for (const auto& pipelineStats : task->taskStats().pipelineStats) {
+      for (const auto& operatorStats : pipelineStats.operatorStats) {
+        usedCudf |= operatorStats.operatorType == cudfOperator;
+      }
+    }
+    EXPECT_TRUE(usedCudf);
+
+    // The type compares only the instants, so read the packed values directly.
+    const auto* zoned =
+        result->childAt("k")->loadedVector()->as<SimpleVector<int64_t>>();
+    std::vector<int64_t> actual;
+    for (vector_size_t row = 0; row < zoned->size(); ++row) {
+      actual.push_back(zoned->valueAt(row));
+    }
+    EXPECT_THAT(actual, testing::UnorderedElementsAreArray(values));
   }
 }
 

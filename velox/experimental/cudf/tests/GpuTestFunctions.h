@@ -20,6 +20,7 @@ namespace facebook::velox::cudf_velox::gpu_sfi {
 
 /// Registers the test-only GPU simple functions, which exercise argument
 /// handling no production registration covers yet:
+///   test_millis_utc(timestamp with time zone) -> bigint
 ///   test_initialize_constant(bigint, bigint) -> bigint, which returns the
 ///     second argument as initialize() saw it, -1 when it was not a constant.
 ///   test_constant_varchar_length(bigint, constant varchar) -> bigint, which
