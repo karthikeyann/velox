@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/experimental/cudf/exec/CudfJoin.h"
+#include "velox/experimental/cudf/exec/CudfJoinBridge.h"
 #include "velox/experimental/cudf/exec/CudfJoinBuild.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
 #include "velox/experimental/cudf/expression/AstExpression.h"
@@ -36,6 +37,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <vector>
 
 namespace facebook::velox::cudf_velox {
 
@@ -43,60 +45,12 @@ class CudaEvent;
 class CudfExpression;
 
 /**
- * @brief Bridge for transferring build-side hash tables between build and probe
- * operators.
- *
- * This bridge manages the lifecycle of CUDF hash join objects and ensures
- * proper synchronization between build and probe phases. It stores the
- * constructed hash tables and hash join objects created from build-side data,
- * making them available to probe operators across different driver threads.
- *
- * The bridge handles batched hash tables when build data exceeds
- * cudf::size_type limits, and manages CUDA stream coordination between build
- * and probe operations.
- */
-class CudfHashJoinBridge : public exec::JoinBridge {
- public:
-  // The bridge transfers all build side batches and the hash join objects
-  // constructed from them to the probe operator
-  /** @brief Hash tables paired with their corresponding join objects for
-   * batched processing */
-  using hash_type = std::pair<
-      std::vector<std::shared_ptr<cudf::table>>,
-      std::vector<std::shared_ptr<cudf::hash_join>>>;
-
-  void setHashTable(std::optional<hash_type> hashObject);
-
-  std::optional<hash_type> hashOrFuture(ContinueFuture* future);
-
-  // Store and retrieve the CUDA stream used for building the hash join.
-  void setBuildStream(cuda::stream_ref buildStream);
-
-  std::optional<cuda::stream_ref> getBuildStream();
-
-  void setBuildReadyEvent(std::shared_ptr<CudaEvent> buildReadyEvent);
-
-  std::shared_ptr<CudaEvent> getBuildReadyEvent();
-
- private:
-  /** @brief Hash tables and join objects transferred from build to probe
-   * operators */
-  std::optional<hash_type> hashObject_;
-  /** @brief CUDA stream used by build operator for proper synchronization */
-  std::optional<cuda::stream_ref> buildStream_;
-  /** @brief Event recorded after build-side CUDA work is ready for probes */
-  std::shared_ptr<CudaEvent> buildReadyEvent_;
-};
-
-/**
  * @brief Build operator that constructs CUDF hash tables from build-side input
  * data.
  *
- * This operator accumulates all build-side input batches and constructs hash
- * tables when all input is received. It handles batching when data exceeds
- * cudf::size_type limits and coordinates with other driver threads to ensure
- * only one driver performs the final hash table construction. The constructed
- * hash tables are transferred to probe operators via CudfHashJoinBridge.
+ * Builds the hash tables from the inputs of all build drivers, split into
+ * batches when the data exceeds cudf::size_type limits. The constructed hash
+ * tables are transferred to probe operators via CudfHashJoinBridge.
  */
 class CudfHashJoinBuild : public CudfJoinBuild {
  public:
@@ -126,8 +80,6 @@ class CudfHashJoinBuild : public CudfJoinBuild {
  */
 class CudfHashJoinProbe : public CudfOperatorBase {
  public:
-  using hash_type = CudfHashJoinBridge::hash_type;
-
   CudfHashJoinProbe(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
@@ -171,9 +123,27 @@ class CudfHashJoinProbe : public CudfOperatorBase {
  private:
   void waitForBuildReady(cuda::stream_ref stream);
 
+  /// Registers a stream that is about to read hashObject_, rightMatchedFlags_,
+  /// scalars_, tree_, or filterEvaluator_. Must be called before submitting
+  /// those reads so that creating the stream's completion event cannot fail
+  /// once work is in flight.
+  void registerReadStream(cuda::stream_ref stream);
+
+  /// Records the stream's completion event after this operator's last read on
+  /// it has been submitted. Re-recording on a reused stream is sufficient
+  /// because stream ordering makes the latest recording cover earlier batches.
+  void recordReadCompletion(cuda::stream_ref stream) noexcept;
+
+  /// Host-waits for every registered stream's reads, then clears the tracker
+  /// so later isFinished()/doClose() calls do not wait again.
+  void waitForReadCompletion();
+
+  struct ReadStream;
+  ReadStream* findReadStream(cuda::stream_ref stream);
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
   /** @brief Hash tables and join objects received from build operator */
-  std::optional<hash_type> hashObject_;
+  std::optional<CudfHashJoinBuildData> hashObject_;
 
   // Filter related members
   /** @brief Whether to use AST-based filtering (false if filter spans both
@@ -253,12 +223,50 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   /// host-synchronized all-false init state with no pending GPU work.
   std::optional<cuda::stream_ref> lastProbeStream_;
 
+  struct ReadStream {
+    cuda::stream_ref stream;
+    std::unique_ptr<CudaEvent> completion;
+    /// Registered but not yet recorded. Only stays true if recording failed,
+    /// in which case cleanup falls back to synchronizing the whole stream.
+    bool pending{false};
+  };
+
+  /// One reusable completion event per stream this probe instance has read
+  /// shared or operator-owned state on. Streams are tracked independently so
+  /// probe batches on different pool streams can overlap; they only converge
+  /// in waitForReadCompletion(). Bounded by the global stream pool size, so a
+  /// linear search is sufficient.
+  std::vector<ReadStream> readStreams_;
+
   static constexpr auto oobPolicy = cudf::out_of_bounds_policy::NULLIFY;
 
   struct JoinOutput {
     std::unique_ptr<cudf::table> table;
     vector_size_t numRows;
   };
+
+  /**
+   * @brief Appends the probe-side columns that the AST filter reads but cannot
+   * compute itself.
+   * @param probeView Probe-side table view
+   * @param precomputed Receives the appended columns; must outlive the result
+   * @param stream CUDA stream for operations
+   * @return probeView with the precomputed columns appended, or probeView
+   * itself when the join has no AST filter or the filter needs none
+   */
+  cudf::table_view extendProbeTable(
+      cudf::table_view probeView,
+      std::vector<ColumnOrView>& precomputed,
+      cuda::stream_ref stream) const;
+
+  /**
+   * @brief Returns build batch batchIndex with its cached precomputed filter
+   * columns appended, or buildView when the join has no AST filter or the
+   * filter needs none.
+   */
+  cudf::table_view extendedBuildTable(
+      size_t batchIndex,
+      cudf::table_view buildView) const;
 
   /**
    * @brief Performs inner join between probe table and all build tables.

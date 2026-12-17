@@ -331,15 +331,13 @@ WaveDriver::WaveDriver(
   pipelines_.front().canAdvance = true;
 }
 
-bool WaveDriver::shouldYield(
-    exec::StopReason taskStopReason,
-    size_t startTimeMs) const {
+bool WaveDriver::shouldYield(exec::StopReason taskStopReason) const {
   // Checks task-level yield signal, driver-level yield signal and table scan
   // output processing time limit.
   return taskStopReason == exec::StopReason::kYield ||
       operatorCtx()->driverCtx()->driver->shouldYield() ||
       ((getOutputTimeLimitMs_ != 0) &&
-       (getCurrentTimeMs() - startTimeMs) >= getOutputTimeLimitMs_);
+       getOutputWatch_.elapsed().count() >= getOutputTimeLimitMs_);
 }
 
 RowVectorPtr WaveDriver::getOutput() {
@@ -347,8 +345,32 @@ RowVectorPtr WaveDriver::getOutput() {
     return nullptr;
   }
   barrier_->enter();
-  startTimeMs_ = getCurrentTimeMs();
+  getOutputWatch_.reset();
   [[maybe_unused]] auto guard = folly::makeGuard([&]() { barrier_->leave(); });
+  auto result = advancePipelines();
+  try {
+    waitForKernelsOnSharedState();
+  } catch (const std::exception&) {
+    setError();
+    throw;
+  }
+  return result;
+}
+
+void WaveDriver::waitForKernelsOnSharedState() {
+  if (barrier_->stateMap().states.empty()) {
+    return;
+  }
+  for (auto& pipeline : pipelines_) {
+    // A pipeline that returns batches does not update the shared state, and
+    // its arrived streams must go through makeResult().
+    if (!pipeline.makesHostResult) {
+      waitForArrival(pipeline);
+    }
+  }
+}
+
+RowVectorPtr WaveDriver::advancePipelines() {
   int32_t last = pipelines_.size() - 1;
   try {
     for (int32_t i = last; i >= 0; --i) {
@@ -420,7 +442,7 @@ bool WaveDriver::maybeWaitForPeers() {
   std::vector<ContinuePromise> promises;
   std::vector<std::shared_ptr<exec::Operator>> peerOperators;
 
-  if (!operatorCtx_->allPeersFinished(
+  if (!operatorCtx_->allPeersArrived(
           &blockingFuture_, promises, peerOperators)) {
     blockingReason_ = exec::BlockingReason::kYield;
     return true;
@@ -619,8 +641,7 @@ Advance WaveDriver::advance(int pipelineIdx) {
   for (;;) {
     const exec::StopReason taskStopReason =
         operatorCtx()->driverCtx()->task->shouldStop();
-    if (shouldStop(taskStopReason) ||
-        shouldYield(taskStopReason, startTimeMs_)) {
+    if (shouldStop(taskStopReason) || shouldYield(taskStopReason)) {
       blockingReason_ = exec::BlockingReason::kYield;
       blockingFuture_ = ContinueFuture{folly::Unit{}};
       // A point for test code injection.
@@ -713,7 +734,9 @@ RowVectorPtr WaveDriver::makeResult(
     WaveStream& stream,
     const OperandSet& lastSet) {
   auto& last = *pipelines_.back().operators.back();
-  auto& rowType = last.outputType();
+  // The plan's output type. The last Wave operator may produce fewer columns,
+  // e.g. a scan whose struct fields are projected without a kernel.
+  auto& rowType = outputType_;
   auto operatorId = last.operatorId();
   std::vector<VectorPtr> children(rowType->size());
   int32_t numRows = stream.getOutput(
@@ -816,6 +839,15 @@ void WaveDriver::updateStats() {
       "wave.stagingNanos",
       RuntimeCounter(
           waveStats_.stagingTime.micros * 1000, RuntimeCounter::Unit::kNanos));
+  lockedStats->addRuntimeStat(
+      "wave.numReaderKernels", RuntimeCounter(waveStats_.numReaderKernels));
+  lockedStats->addRuntimeStat(
+      "wave.numNewReaderKernels",
+      RuntimeCounter(waveStats_.numNewReaderKernels));
+  lockedStats->addRuntimeStat(
+      "wave.readerLaunchNanos",
+      RuntimeCounter(
+          waveStats_.readerLaunchMicros * 1000, RuntimeCounter::Unit::kNanos));
   if (FLAGS_wave_transfer_timing) {
     lockedStats->addRuntimeStat(
         "wave.transferWaitNanos",

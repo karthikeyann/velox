@@ -77,6 +77,17 @@ TEST_F(HashTest, string) {
   EXPECT_EQ(hash<std::string>(std::nullopt), 42);
 }
 
+TEST_F(HashTest, unalignedString) {
+  // Non-inlined strings are stored back to back in the string buffer, so the
+  // second string starts at an odd offset.
+  auto input =
+      makeFlatVector<std::string>({"abcdefghijklm", "nopqrstuvwxyz0123456789"});
+  auto expected = makeFlatVector<int32_t>(
+      {hash<std::string>("abcdefghijklm").value(),
+       hash<std::string>("nopqrstuvwxyz0123456789").value()});
+  assertEqualVectors(expected, hash(input));
+}
+
 TEST_F(HashTest, longDecimal) {
   EXPECT_EQ(hash<int128_t>(12345678), -277285195);
   EXPECT_EQ(hash<int128_t>(0), -783713497);
@@ -151,6 +162,12 @@ TEST_F(HashTest, double) {
   EXPECT_EQ(hash<double>(0), -1670924195);
   EXPECT_EQ(hash<double>(1), -460888942);
   EXPECT_EQ(hash<double>(limits::quiet_NaN()), -1281358385);
+  EXPECT_EQ(
+      hash<double>(std::bit_cast<double>(uint64_t{0x7ff8000000000001})),
+      -1281358385);
+  EXPECT_EQ(
+      hash<double>(std::bit_cast<double>(uint64_t{0xfff0000000000001})),
+      -1281358385);
   EXPECT_EQ(hash<double>(limits::infinity()), 833680482);
   EXPECT_EQ(hash<double>(-limits::infinity()), 461104036);
 }
@@ -163,6 +180,10 @@ TEST_F(HashTest, float) {
   EXPECT_EQ(hash<float>(0), 933211791);
   EXPECT_EQ(hash<float>(1), -466301895);
   EXPECT_EQ(hash<float>(limits::quiet_NaN()), -349261430);
+  EXPECT_EQ(
+      hash<float>(std::bit_cast<float>(uint32_t{0x7fc00001})), -349261430);
+  EXPECT_EQ(
+      hash<float>(std::bit_cast<float>(uint32_t{0xff800001})), -349261430);
   EXPECT_EQ(hash<float>(limits::infinity()), 2026854605);
   EXPECT_EQ(hash<float>(-limits::infinity()), 427440766);
 }
@@ -299,6 +320,10 @@ TEST_F(HashTest, simd) {
   runSIMDHashAndAssert<std::string>("Spark", 228093765, 33);
   runSIMDHashAndAssert<float>(1, -466301895, 77);
   runSIMDHashAndAssert<double>(1, -460888942, 1000, 32);
+  runSIMDHashAndAssert<float>(
+      std::bit_cast<float>(uint32_t{0x7fc00001}), -349261430, 77);
+  runSIMDHashAndAssert<double>(
+      std::bit_cast<double>(uint64_t{0x7ff8000000000001}), -1281358385, 1000);
   runSIMDHashAndAssert<Timestamp>(
       Timestamp::fromMicros(12345678), 1402875301, 1000);
 

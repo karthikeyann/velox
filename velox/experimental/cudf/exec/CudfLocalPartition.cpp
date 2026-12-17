@@ -53,11 +53,37 @@ int64_t retainedBytes(const CudfVector& vector) {
 }
 } // namespace
 
+std::vector<column_index_t> CudfLocalPartition::hashPartitionKeyChannels(
+    const core::LocalPartitionNode& planNode) {
+  const auto* hashSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+      &planNode.partitionFunctionSpec());
+  if (!hashSpec) {
+    return {};
+  }
+  // The spec exposes its key channels only through its serialized form.
+  const auto keyChannels =
+      ISerializable::deserialize<std::vector<column_index_t>>(
+          hashSpec->serialize()["keyChannels"]);
+  // A constant key hashes every row alike, so it does not change how rows
+  // split.
+  std::vector<column_index_t> channels;
+  for (const auto channel : keyChannels) {
+    if (channel != kConstantChannel) {
+      channels.push_back(channel);
+    }
+  }
+  return channels;
+}
+
 bool CudfLocalPartition::shouldReplace(
     const std::shared_ptr<const core::LocalPartitionNode>& planNode) {
   // Only replace for Hash, Round Robin, and Round Robin Row-Wise Partitioning.
+  if (dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+          &planNode->partitionFunctionSpec())) {
+    // A spec whose keys are all constant sends every row to one partition.
+    return !hashPartitionKeyChannels(*planNode).empty();
+  }
   if (isAnyOf<
-          exec::HashPartitionFunctionSpec,
           exec::RoundRobinPartitionFunctionSpec,
           core::GatherPartitionFunctionSpec>(
           &planNode->partitionFunctionSpec())) {
@@ -88,53 +114,14 @@ CudfLocalPartition::CudfLocalPartition(
       queues_{
           ctx->task->getLocalExchangeQueues(ctx->splitGroupId, planNode->id())},
       numPartitions_{queues_.size()} {
-  // Following is IMO a hacky way to get the partition key indices. It is to
-  // workaround the fact that the partition spec constructs the hash function
-  // directly and has no public methods to get the partition key indices.
-
-  // When the operator is of type kRepartition, the partition spec is a string
-  // in the format "HASH(key1, key2, ...)"
-  // We're going to extract the keys between HASH( and ) and find their indices
-  // in the output row type.
-
   // When operator is of type kGather, we don't need to store any partition key
   // indices because we're going to merge all the incoming streams together.
-
-  // Get partition function specification string
   std::string spec = planNode->partitionFunctionSpec().toString();
   auto* hashFunctionSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
       &planNode->partitionFunctionSpec());
 
-  // Only parse keys if it's a hash function
   if (hashFunctionSpec) {
-    // Extract keys between HASH( and )
-    size_t start = spec.find("HASH(") + 5;
-    size_t end = spec.find(")", start);
-    if (start != std::string::npos && end != std::string::npos) {
-      std::string keysStr = spec.substr(start, end - start);
-
-      // Split by comma to get individual keys.
-      std::vector<std::string> keys;
-      size_t pos = 0;
-      while ((pos = keysStr.find(",")) != std::string::npos) {
-        std::string key = keysStr.substr(0, pos);
-        keys.push_back(key);
-        keysStr.erase(0, pos + 1);
-      }
-      keys.push_back(keysStr); // Add the last key.
-
-      // Find field indices for each key.
-      const auto& rowType = planNode->outputType();
-      for (const auto& key : keys) {
-        auto trimmedKey = key;
-        // Trim whitespace
-        trimmedKey.erase(0, trimmedKey.find_first_not_of(" "));
-        trimmedKey.erase(trimmedKey.find_last_not_of(" ") + 1);
-
-        auto fieldIndex = rowType->getChildIdx(trimmedKey);
-        partitionKeyIndices_.push_back(fieldIndex);
-      }
-    }
+    partitionKeyIndices_ = hashPartitionKeyChannels(*planNode);
     partitionFunctionType_ = PartitionFunctionType::kHash;
   } else if (
       dynamic_cast<const exec::RoundRobinPartitionFunctionSpec*>(
@@ -226,11 +213,11 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
             cudf::hash_id::HASH_MURMUR3,
             kLocalExchangeHashSeed,
             stream,
-            get_temp_mr());
+            tempMrs());
       } else if (
           partitionFunctionType_ == PartitionFunctionType::kRoundRobinRow) {
         auto result = cudf::round_robin_partition(
-            tableView, numPartitions_, counter_, stream, get_temp_mr());
+            tableView, numPartitions_, counter_, stream, tempMrs());
         counter_ = (counter_ + cudfVector->size()) % numPartitions_;
         return result;
       }
@@ -266,7 +253,8 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
           pool(),
           outputType_,
           partitionData.num_rows(),
-          std::make_unique<cudf::table>(partitionData, stream, get_output_mr()),
+          std::make_unique<cudf::table>(
+              partitionData, stream, withTempMr(get_output_mr())),
           stream);
       enqueuePartition(i, partitionCudfVector);
     }

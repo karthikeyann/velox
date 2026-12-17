@@ -239,13 +239,20 @@ inline void toJson<TypeKind::TIMESTAMP>(
     folly::toAppend<std::string, int64_t>(value.toMicros(), &result);
   } else {
     // Spark converts Timestamp in ISO8601 format by default.
-    static const auto formatter =
+    static const auto kTimestampFormatter =
         functions::buildJodaDateTimeFormatter("yyyy-MM-dd'T'HH:mm:ss.SSSZZ")
             .value();
-    const auto maxSize = formatter->maxResultSize(options.timeZone);
+    static const auto kTimestampUtcFormatter =
+        functions::buildJodaDateTimeFormatter("yyyy-MM-dd'T'HH:mm:ss.SSS")
+            .value();
+    const bool isTimestampUtc = input.type()->equivalent(*TIMESTAMP_UTC());
+    const auto& formatter =
+        isTimestampUtc ? kTimestampUtcFormatter : kTimestampFormatter;
+    const auto* timeZone = isTimestampUtc ? nullptr : options.timeZone;
+    const auto maxSize = formatter->maxResultSize(timeZone);
     std::vector<char> buffer(maxSize);
-    auto size = formatter->format(
-        value, options.timeZone, maxSize, buffer.data(), false, "Z");
+    auto size =
+        formatter->format(value, timeZone, maxSize, buffer.data(), false, "Z");
     result.append("\"").append(buffer.data(), size).append("\"");
   }
 }
@@ -360,7 +367,12 @@ inline void toJson<TypeKind::MAP>(
 // ToJsonFunction converts a Json object(ROW, ARRAY, or MAP) to a Json string.
 // When 'allowScalarRoot' is true, a scalar root is accepted as well. All other
 // type checks still apply, including that a MAP key cannot be or contain a MAP.
-template <typename T, bool allowScalarRoot = false>
+// When 'preserveNullFields' is true, includes null ROW fields regardless of the
+// query's JSON null-field setting.
+template <
+    typename T,
+    bool allowScalarRoot = false,
+    bool preserveNullFields = false>
 struct ToJsonFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
@@ -381,7 +393,8 @@ struct ToJsonFunction {
         "to_json function does not support type {}.",
         inputTypes[0]->toString());
     sessionTimezone_ = getTimeZoneFromConfig(config);
-    ignoreNullFields_ = SparkQueryConfig{config}.jsonIgnoreNullFields();
+    ignoreNullFields_ =
+        !preserveNullFields && SparkQueryConfig{config}.jsonIgnoreNullFields();
   }
 
   FOLLY_ALWAYS_INLINE bool call(

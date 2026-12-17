@@ -18,9 +18,11 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <span>
 #include "velox/core/PlanNode.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
+#include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/Operator.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
@@ -68,6 +70,7 @@ UcxPartitionedOutput::UcxPartitionedOutput(
     int32_t operatorId,
     exec::DriverCtx* ctx,
     const std::shared_ptr<const core::PartitionedOutputNode>& planNode,
+    bool eagerFlush,
     const std::shared_ptr<UcxOutputQueueManager>& queueManager)
     : Operator(
           ctx,
@@ -86,7 +89,9 @@ UcxPartitionedOutput::UcxPartitionedOutput(
       driverId_(ctx->driverId),
       targetRowsPerChunk_(ctx->queryConfig().get<int64_t>(
           CudfConfig::kUcxPartitionedOutputBatchRows,
-          CudfConfig::getInstance().partitionedOutputBatchRows)) {
+          CudfConfig::getInstance().partitionedOutputBatchRows)),
+      eagerFlush_(
+          eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()) {
   VELOX_CHECK_NOT_NULL(
       queueManager, "UcxPartitionedOutput requires an output queue manager");
   VELOX_CHECK(
@@ -129,7 +134,8 @@ void UcxPartitionedOutput::addInput(RowVectorPtr input) {
   pendingRows_ += cudfVector->size();
   pendingInputs_.push_back(std::move(cudfVector));
 
-  if (targetRowsPerChunk_ <= 0 || pendingRows_ >= targetRowsPerChunk_) {
+  if (eagerFlush_ || targetRowsPerChunk_ <= 0 ||
+      pendingRows_ >= targetRowsPerChunk_) {
     flushPending();
   }
 }
@@ -197,10 +203,9 @@ void UcxPartitionedOutput::flushPending() {
       }
 
       cudf::detail::join_streams(inputStreams, stream);
-      mergedTable = cudf::concatenate(views, stream, get_temp_mr());
+      mergedTable = cudf::concatenate(views, stream, tempMrs());
 
-      orderCudfVectorDeallocationsAfterStream(
-          pendingInputs_, inputStreams, stream);
+      orderCudfVectorDeallocationsAfterStream(pendingInputs_, stream);
 
       // Free input GPU memory before partitioning (peak = 2x -> 1x).
       pendingInputs_.clear();
@@ -223,7 +228,8 @@ void UcxPartitionedOutput::flushPending() {
         partitionAndEnqueue(tableView, numRows, stream);
       }
     } else if (numRows > 0) {
-      auto packedCols = cudf::pack(tableView, stream, get_output_mr());
+      auto packedCols =
+          cudf::pack(tableView, stream, withTempMr(get_output_mr()));
       stream.sync();
       auto packedColsPtr = std::make_unique<cudf::packed_columns>(
           std::move(packedCols.metadata), std::move(packedCols.gpu_data));
@@ -292,53 +298,32 @@ UcxPartitionedOutput::sharedQueueManager() {
 
 void UcxPartitionedOutput::initPartitionKeys(
     const std::shared_ptr<const core::PartitionedOutputNode>& planNode) {
-  // Following Logic copied direcly from CudLocalPartition (!)
-
-  // Following is IMO a hacky way to get the partition key indices. It is to
-  // workaround the fact that the partition spec constructs the hash function
-  // directly and has no public methods to get the partition key indices.
-
-  // When the operator is of type kRepartition, the partition spec is a string
-  // in the format "HASH(key1, key2, ...)"
-  // We're going to extract the keys between HASH( and ) and find their indices
-  // in the output row type.
-
-  // When operator is of type kGather, we don't need to store any partition key
-  // indices because we're going to merge all the incoming streams together.
-
-  // Get partition function specification string
+  // A gather spec needs no partition keys: all incoming streams merge.
   spec_ = planNode->partitionFunctionSpec().toString();
 
-  // Only parse keys if it's a hash function
-  if (spec_.find("HASH(") != std::string::npos) {
-    // Extract keys between HASH( and )
-    size_t start = spec_.find("HASH(") + 5;
-    size_t end = spec_.find(")", start);
-    if (start != std::string::npos && end != std::string::npos) {
-      std::string keysStr = spec_.substr(start, end - start);
-
-      // Split by comma to get individual keys.
-      std::vector<std::string> keys;
-      size_t pos = 0;
-      while ((pos = keysStr.find(",")) != std::string::npos) {
-        std::string key = keysStr.substr(0, pos);
-        keys.push_back(key);
-        keysStr.erase(0, pos + 1);
-      }
-      keys.push_back(keysStr); // Add the last key.
-
-      // Find field indices for each key.
-      const auto& rowType = planNode->outputType();
-      for (const auto& key : keys) {
-        auto trimmedKey = key;
-        // Trim whitespace
-        trimmedKey.erase(0, trimmedKey.find_first_not_of(" "));
-        trimmedKey.erase(trimmedKey.find_last_not_of(" ") + 1);
-
-        auto fieldIndex = rowType->getChildIdx(trimmedKey);
-        partitionKeyIndices_.push_back(fieldIndex);
-      }
+  const auto* hashSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+      &planNode->partitionFunctionSpec());
+  if (!hashSpec) {
+    return;
+  }
+  // The spec exposes its key channels only through its serialized form. They
+  // index the input, and partitioning runs on the output layout.
+  const auto keyChannels =
+      ISerializable::deserialize<std::vector<column_index_t>>(
+          hashSpec->serialize()["keyChannels"]);
+  const auto& inputType = planNode->inputType();
+  const auto& outputType = planNode->outputType();
+  for (const auto channel : keyChannels) {
+    // Senders that feed one join must send equal keys to the same destination,
+    // and one of them may hash a constant where another hashes a column. The
+    // hash here covers columns only, so it cannot keep them in step.
+    if (channel == kConstantChannel) {
+      VELOX_NYI(
+          "UCX partitioned output does not support a constant partition key: {}",
+          spec_);
     }
+    partitionKeyIndices_.push_back(
+        outputType->getChildIdx(inputType->nameOf(channel)));
   }
 }
 
@@ -395,7 +380,7 @@ void UcxPartitionedOutput::equalPartitionRowCountOnly(
     if (rowsPerDestination[destination] == 0) {
       continue;
     }
-    auto packed = cudf::pack(tableView, stream, mr);
+    auto packed = cudf::pack(tableView, stream, withTempMr(mr));
     perDestination[destination] = std::make_unique<cudf::packed_columns>(
         std::move(packed.metadata), std::move(packed.gpu_data));
   }
@@ -464,7 +449,7 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
   auto replicateMask = cudf::is_null(
       tableView.column(static_cast<cudf::size_type>(*firstNullableKey)),
       stream,
-      mr);
+      withTempMr(mr));
   for (auto key = std::next(firstNullableKey);
        key != partitionKeyIndices_.end();
        ++key) {
@@ -474,14 +459,14 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
     if (keyColumn.null_count() == 0) {
       continue;
     }
-    auto keyIsNull = cudf::is_null(keyColumn, stream, mr);
+    auto keyIsNull = cudf::is_null(keyColumn, stream, withTempMr(mr));
     replicateMask = cudf::binary_operation(
         replicateMask->view(),
         keyIsNull->view(),
         cudf::binary_operator::LOGICAL_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        mr);
+        withTempMr(mr));
   }
 
   // The arbitrary row rides along in the same mask, so it is replicated exactly
@@ -489,17 +474,18 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
   if (needsArbitraryRow) {
     auto maskView = replicateMask->mutable_view();
     const auto trueScalar =
-        cudf::numeric_scalar<bool>(true, true, stream, get_temp_mr());
-    cudf::fill_in_place(maskView, 0, 1, trueScalar, stream);
+        cudf::numeric_scalar<bool>(true, true, stream, tempMrs());
+    cudf::fill_in_place(
+        maskView, 0, 1, trueScalar, stream, cudf::memory_resources{mr, mr});
   }
 
-  // apply_boolean_mask keeps the true rows and apply_deletion_mask keeps the
+  // apply_retention_mask keeps the true rows and apply_deletion_mask keeps the
   // false ones, so the two results are an exact partition of the input: no row
   // is both replicated and routed, and none is dropped.
-  const auto replicatedRows =
-      cudf::apply_boolean_mask(tableView, replicateMask->view(), stream, mr);
-  const auto routedRows =
-      cudf::apply_deletion_mask(tableView, replicateMask->view(), stream, mr);
+  const auto replicatedRows = cudf::apply_retention_mask(
+      tableView, replicateMask->view(), stream, withTempMr(mr));
+  const auto routedRows = cudf::apply_deletion_mask(
+      tableView, replicateMask->view(), stream, withTempMr(mr));
 
   packAndEnqueueToAllDestinations(replicatedRows->view(), stream);
   replicatedAnyRow_ = true;
@@ -526,7 +512,7 @@ void UcxPartitionedOutput::packAndEnqueueToAllDestinations(
   std::vector<std::unique_ptr<cudf::packed_columns>> perDestination;
   perDestination.reserve(numPartitions_);
   for (size_t destination = 0; destination < numPartitions_; ++destination) {
-    auto packed = cudf::pack(tableView, stream, mr);
+    auto packed = cudf::pack(tableView, stream, withTempMr(mr));
     perDestination.push_back(
         std::make_unique<cudf::packed_columns>(
             std::move(packed.metadata), std::move(packed.gpu_data)));
@@ -563,7 +549,7 @@ void UcxPartitionedOutput::hashPartition(
       cudf::hash_id::HASH_MURMUR3,
       cudf::DEFAULT_HASH_SEED,
       stream,
-      get_temp_mr());
+      tempMrs());
 
   VELOX_CHECK_EQ(partitionOffsets.size(), numPartitions_ + 1);
   VELOX_CHECK_EQ(partitionOffsets[0], 0);
@@ -597,8 +583,11 @@ void UcxPartitionedOutput::splitAndEnqueue(
   // table, which the loop below would index out of bounds. Such payloads are
   // routed to equalPartitionRowCountOnly instead and never arrive here.
   VELOX_CHECK_GT(tableView.num_columns(), 0);
-  auto contiguousTables =
-      cudf::contiguous_split(tableView, offsets, stream, get_output_mr());
+  auto contiguousTables = cudf::contiguous_split(
+      tableView,
+      std::span<const cudf::size_type>{offsets},
+      stream,
+      withTempMr(get_output_mr()));
 
   // Synchronize the stream to ensure CUDA operations complete before enqueuing.
   // UCXX/UCX is not stream-aware, so without syncing, data could be sent before

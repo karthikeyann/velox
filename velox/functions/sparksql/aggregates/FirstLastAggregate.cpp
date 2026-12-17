@@ -372,6 +372,9 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
       if constexpr (numeric) {
         *accumulator = TData();
       } else {
+        if (accumulator->has_value()) {
+          accumulator->value().destroy(Aggregate::allocator_);
+        }
         *accumulator = SingleValueAccumulator();
       }
     }
@@ -392,10 +395,7 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
         return;
       }
 
-      if constexpr (!ignoreNull) {
-        Aggregate::setNull(group);
-        *accumulator = TData();
-      }
+      updateNull(group);
     }
   }
 
@@ -418,13 +418,7 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
       return;
     }
 
-    if constexpr (!ignoreNull) {
-      if (accumulator->has_value()) {
-        accumulator->value().destroy(Aggregate::allocator_);
-      }
-      Aggregate::setNull(group);
-      *accumulator = SingleValueAccumulator();
-    }
+    updateNull(group);
   }
 };
 
@@ -491,6 +485,10 @@ AggregateRegistrationResult registerFirstLast(
                 resultType);
           case TypeKind::HUGEINT:
             return std::make_unique<TClass<ignoreNull, int128_t, true>>(
+                resultType);
+          case TypeKind::UNKNOWN:
+            // UNKNOWN values are always null, so no value payload is needed.
+            return std::make_unique<TClass<ignoreNull, UnknownValue, true>>(
                 resultType);
           case TypeKind::VARBINARY:
           case TypeKind::VARCHAR:

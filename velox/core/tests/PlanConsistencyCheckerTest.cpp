@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/core/FixedPointPlanNodes.h"
 #include "velox/core/PlanConsistencyChecker.h"
 #include "velox/parse/PlanNodeIdGenerator.h"
 
@@ -145,6 +146,41 @@ TEST_F(PlanConsistencyCheckerTest, project) {
     VELOX_ASSERT_THROW(
         PlanConsistencyChecker::check(projectNode), "Field not found: x");
   }
+}
+
+TEST_F(PlanConsistencyCheckerTest, parallelProject) {
+  auto valuesNode =
+      std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{});
+  auto input = std::make_shared<ProjectNode>(
+      nextId(),
+      std::vector<std::string>{"identity"},
+      std::vector<TypedExprPtr>{Lit(1)},
+      valuesNode);
+  const auto makeParallelProject = [&](std::vector<std::string> names,
+                                       std::vector<std::string> identities) {
+    return std::make_shared<ParallelProjectNode>(
+        nextId(),
+        std::move(names),
+        std::vector<std::vector<TypedExprPtr>>{{Lit(true)}, {Lit(1)}},
+        std::move(identities),
+        input);
+  };
+
+  ASSERT_NO_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"a", "b"}, {})));
+  ASSERT_NO_THROW(
+      PlanConsistencyChecker::check(
+          makeParallelProject({"a", "b"}, {"identity"})));
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(
+          makeParallelProject({"identity", "b"}, {"identity"})),
+      "Duplicate output column: identity");
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"", "b"}, {})),
+      "Output column name cannot be empty");
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"a", "a"}, {})),
+      "Duplicate output column: a");
 }
 
 TEST_F(PlanConsistencyCheckerTest, aggregation) {
@@ -347,6 +383,55 @@ TEST_F(PlanConsistencyCheckerTest, hashJoin) {
         PlanConsistencyChecker::check(joinNode),
         "Duplicate join condition: \"a\" = \"c\"");
   }
+}
+
+// The checker checks the plans a fixed point runs.
+TEST_F(PlanConsistencyCheckerTest, fixedPoint) {
+  const auto schema = ROW("x", BIGINT());
+  auto body = std::make_shared<FilterNode>(
+      nextId(),
+      Col(BOOLEAN(), "missing"),
+      std::make_shared<StateSourceNode>(
+          nextId(), "n", schema->names(), /*delta=*/false, schema));
+  auto fixedPoint = std::make_shared<FixedPointNode>(
+      nextId(),
+      std::vector<StateDeclarationPtr>{std::make_shared<VectorStateDeclaration>(
+          "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
+      std::vector<PlanNodePtr>{body},
+      ConvergenceConfig{
+          .maxIterations = 1, .errorWhenMaxIterationReached = false},
+      "n");
+
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(fixedPoint), "Field not found: missing");
+}
+
+// Plan node ids are unique across the whole plan, the plans a fixed point runs
+// included.
+TEST_F(PlanConsistencyCheckerTest, planNodeIds) {
+  auto values = std::make_shared<ValuesNode>("0", std::vector<RowVectorPtr>{});
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(
+          std::make_shared<LimitNode>("0", 0, 1, /*isPartial=*/false, values)),
+      "Duplicate plan node id: 0");
+
+  const auto schema = ROW("x", BIGINT());
+  auto makeFixedPoint = [&](const PlanNodeId& bodyId) {
+    return std::make_shared<FixedPointNode>(
+        "1",
+        std::vector<StateDeclarationPtr>{
+            std::make_shared<VectorStateDeclaration>(
+                "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
+        std::vector<PlanNodePtr>{std::make_shared<StateSourceNode>(
+            bodyId, "n", schema->names(), /*delta=*/false, schema)},
+        ConvergenceConfig{
+            .maxIterations = 1, .errorWhenMaxIterationReached = false},
+        "n");
+  };
+  ASSERT_NO_THROW(PlanConsistencyChecker::check(makeFixedPoint("2")));
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeFixedPoint("1")),
+      "Duplicate plan node id: 1");
 }
 
 TEST_F(PlanConsistencyCheckerTest, nestedLoopJoin) {
