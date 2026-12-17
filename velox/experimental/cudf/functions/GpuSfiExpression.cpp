@@ -135,11 +135,12 @@ const gpu_sfi::GpuFunctionEntry* resolve(const core::TypedExprPtr& expr) {
   return nullptr;
 }
 
-// Forms the descriptor the kernel reads an argument through.
+// Forms the descriptor the kernel reads an argument through. A mask with no
+// null set is dropped, so that the launch need not record validity for it.
 GpuArgView toArgView(const cudf::column_view& column, bool isConstant) {
   return GpuArgView{
       static_cast<const void*>(column.head<uint8_t>()),
-      column.null_mask(),
+      column.null_count() > 0 ? column.null_mask() : nullptr,
       column.offset(),
       isConstant};
 }
@@ -337,37 +338,26 @@ ColumnOrView GpuSfiExpression::eval(
       instance_.empty() ? nullptr : instance_.data(),
       static_cast<int32_t>(instance_.size()),
       static_cast<uint8_t>(initializeError_)};
-  if (errors == nullptr) {
-    // A failed initialize() leaves no value to keep for the rows it declines,
-    // and without a collector no owner can raise Velox's error for them.
-    if (initializeError_ != gpu_sfi::ErrorClass::kNone && numRows > 0) {
-      VELOX_USER_FAIL(
-          "GPU simple function failed a check in initialize(), and its caller "
-          "cannot re-evaluate the rows on the CPU to raise the error: {}",
-          expression_);
-    }
-    // No owner can act on a declined row, so the launch does not collect. A
-    // row whose body failed a check still has no value, and is null.
-    return launch_(
-        argViews,
-        instance,
-        numRows,
-        outputType_,
-        /*declinedRows=*/nullptr,
-        stream,
-        withTempMr(mr));
+  // A failed initialize() leaves no value to keep for the rows it declines,
+  // and without a collector no owner can raise Velox's error for them.
+  if (errors == nullptr && initializeError_ != gpu_sfi::ErrorClass::kNone &&
+      numRows > 0) {
+    VELOX_USER_FAIL(
+        "GPU simple function failed a check in initialize(), and its caller "
+        "cannot re-evaluate the rows on the CPU to raise the error: {}",
+        expression_);
   }
-
-  // Every launch in this evaluation records into the owner's buffer, which the
-  // owner reads once; reading a device scalar here would synchronize the
-  // stream.
-  auto* const declinedRows = errors->declinedRows(numRows);
+  // Without a collector the launch does not collect, and a row whose body
+  // failed a check is null. With one, every launch in this evaluation records
+  // into the owner's word, which the owner reads once; reading it here would
+  // synchronize the stream per node.
+  auto* const worstKind = errors == nullptr ? nullptr : errors->worstKind();
   return launch_(
       argViews,
       instance,
       numRows,
       outputType_,
-      declinedRows,
+      worstKind,
       stream,
       withTempMr(mr));
 }

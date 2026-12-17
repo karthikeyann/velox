@@ -71,18 +71,19 @@ struct GpuFunctionInstance {
 /// allocated from the output resource of 'resources' and scratch memory from
 /// its temporary resource.
 ///
-/// `declinedRows` is one byte per row, zeroed by the caller, where the launch
-/// records the class of a check the row failed as a GpuErrorKind; null turns
-/// collection off. A row whose body failed a check is null whether or not the
-/// launch collects, since the body produced no value for it. When the
-/// instance's initialize() failed a check, the launch runs no body and declines
-/// every row the function applies to, which requires `declinedRows`.
+/// `worstKind` is one device word, zeroed by the caller, that the launch raises
+/// to the GpuErrorKind of the worst check a row failed; null turns collection
+/// off. With a collector, a declined row's value and validity are meaningless:
+/// the caller discards the whole evaluation once the word is nonzero. Without
+/// one, a row whose body failed a check is null. When the instance's
+/// initialize() failed a check, the launch runs no body and declines every row
+/// the function applies to, which requires `worstKind`.
 using GpuLaunchFn = std::unique_ptr<cudf::column> (*)(
     const std::vector<GpuArgView>& arguments,
     const GpuFunctionInstance& instance,
     cudf::size_type numRows,
     cudf::data_type outputType,
-    uint8_t* declinedRows,
+    uint32_t* worstKind,
     cuda::stream_ref stream,
     cudf::memory_resources resources);
 

@@ -99,7 +99,7 @@ std::unique_ptr<cudf::column> allNullLaunch(
     const gpu_sfi::GpuFunctionInstance& /*instance*/,
     cudf::size_type numRows,
     cudf::data_type outputType,
-    uint8_t* /*declinedRows*/,
+    uint32_t* /*worstKind*/,
     cuda::stream_ref stream,
     cudf::memory_resources resources) {
   return cudf::make_fixed_width_column(
