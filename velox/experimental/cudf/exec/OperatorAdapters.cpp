@@ -81,18 +81,6 @@ namespace facebook::velox::cudf_velox {
 
 namespace {
 
-bool containsCustomComparison(const TypePtr& type) {
-  if (type->providesCustomComparison()) {
-    return true;
-  }
-  for (size_t i = 0; i < type->size(); ++i) {
-    if (containsCustomComparison(type->childAt(i))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Returns 'expression', or the first expression within it, whose type or
 // nested type provides custom comparison, or nullptr if there is none.
 core::TypedExprPtr findCustomComparison(const core::TypedExprPtr& expression) {
@@ -134,6 +122,26 @@ std::vector<core::TypedExprPtr> localMergeComparisonKeys(
     return {};
   }
   return toComparisonKeys(node->sortingKeys(), {});
+}
+
+// LocalPartition and LocalExchange must declare the same keys, or the exchange
+// queues carry vectors of one kind and the consumer expects the other.
+std::vector<core::TypedExprPtr> localPartitionComparisonKeys(
+    const core::PlanNodePtr& planNode) {
+  auto node =
+      std::dynamic_pointer_cast<const core::LocalPartitionNode>(planNode);
+  if (!node) {
+    return {};
+  }
+  const auto& rowType = node->outputType();
+  std::vector<core::TypedExprPtr> keys;
+  for (const auto channel :
+       CudfLocalPartition::hashPartitionKeyChannels(*node)) {
+    keys.push_back(
+        std::make_shared<core::FieldAccessTypedExpr>(
+            rowType->childAt(channel), rowType->nameOf(channel)));
+  }
+  return keys;
 }
 
 } // namespace
@@ -1032,6 +1040,11 @@ class LocalPartitionAdapter : public OperatorAdapter {
     return canRun;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    return localPartitionComparisonKeys(planNode);
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -1094,6 +1107,11 @@ class LocalExchangeAdapter : public OperatorAdapter {
           planNode->id());
     }
     return canRun;
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    return localPartitionComparisonKeys(planNode);
   }
 
   bool acceptsGpuInput() const override {
@@ -1470,7 +1488,17 @@ class WindowAdapter : public OperatorAdapter {
     if (!node) {
       return {};
     }
-    return toComparisonKeys(node->partitionKeys(), node->sortingKeys());
+    auto keys = toComparisonKeys(node->partitionKeys(), node->sortingKeys());
+    // min and max order the values of their argument.
+    const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
+    for (const auto& function : node->windowFunctions()) {
+      const auto& call = function.functionCall;
+      const auto name = stripFunctionPrefix(call->name(), prefix);
+      if (name == "min" || name == "max") {
+        keys.insert(keys.end(), call->inputs().begin(), call->inputs().end());
+      }
+    }
+    return keys;
   }
 
   bool acceptsGpuInput() const override {
@@ -1590,6 +1618,23 @@ class GroupIdAdapter : public OperatorAdapter {
 
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 
+namespace {
+
+// The UCX exchange has no CPU path to fall back to, so a key that cuDF would
+// compare by its physical bits fails the query instead.
+void checkUcxExchangeKeys(const std::vector<core::TypedExprPtr>& keys) {
+  for (const auto& key : keys) {
+    if (auto found = findCustomComparison(key)) {
+      VELOX_NYI(
+          "UCX exchange does not support keys that need custom comparison: {} of type {}",
+          found->toString(),
+          found->type()->toString());
+    }
+  }
+}
+
+} // namespace
+
 /// UcxExchangeAdapter - Keeps the operator; describes its GPU capabilities and,
 /// for a merge exchange, the CudfOrderBy that merges its pages behind it.
 ///
@@ -1642,6 +1687,8 @@ class UcxExchangeAdapter : public OperatorAdapter {
     if (mergeExchangeNode == nullptr) {
       return {}; // A plain exchange needs no merge.
     }
+    const auto& sortingKeys = mergeExchangeNode->sortingKeys();
+    checkUcxExchangeKeys({sortingKeys.begin(), sortingKeys.end()});
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(
         std::make_unique<CudfOrderBy>(operatorId, ctx, mergeExchangeNode));
@@ -1687,9 +1734,14 @@ class UcxPartitionedOutputAdapter : public OperatorAdapter {
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
       const exec::Operator* /*op*/,
-      const core::PlanNodePtr& /*planNode*/,
+      const core::PlanNodePtr& planNode,
       exec::DriverCtx* /*ctx*/,
       int32_t /*operatorId*/) const override {
+    if (const auto node =
+            std::dynamic_pointer_cast<const core::PartitionedOutputNode>(
+                planNode)) {
+      checkUcxExchangeKeys(node->keys());
+    }
     return {}; // Keep original operator.
   }
 

@@ -22,6 +22,7 @@
 #include "velox/core/PlanNode.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
+#include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/Operator.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
@@ -297,53 +298,34 @@ UcxPartitionedOutput::sharedQueueManager() {
 
 void UcxPartitionedOutput::initPartitionKeys(
     const std::shared_ptr<const core::PartitionedOutputNode>& planNode) {
-  // Following Logic copied direcly from CudLocalPartition (!)
-
-  // Following is IMO a hacky way to get the partition key indices. It is to
-  // workaround the fact that the partition spec constructs the hash function
-  // directly and has no public methods to get the partition key indices.
-
-  // When the operator is of type kRepartition, the partition spec is a string
-  // in the format "HASH(key1, key2, ...)"
-  // We're going to extract the keys between HASH( and ) and find their indices
-  // in the output row type.
-
-  // When operator is of type kGather, we don't need to store any partition key
-  // indices because we're going to merge all the incoming streams together.
-
-  // Get partition function specification string
+  // A gather spec needs no partition keys: all incoming streams merge.
   spec_ = planNode->partitionFunctionSpec().toString();
 
-  // Only parse keys if it's a hash function
-  if (spec_.find("HASH(") != std::string::npos) {
-    // Extract keys between HASH( and )
-    size_t start = spec_.find("HASH(") + 5;
-    size_t end = spec_.find(")", start);
-    if (start != std::string::npos && end != std::string::npos) {
-      std::string keysStr = spec_.substr(start, end - start);
-
-      // Split by comma to get individual keys.
-      std::vector<std::string> keys;
-      size_t pos = 0;
-      while ((pos = keysStr.find(",")) != std::string::npos) {
-        std::string key = keysStr.substr(0, pos);
-        keys.push_back(key);
-        keysStr.erase(0, pos + 1);
-      }
-      keys.push_back(keysStr); // Add the last key.
-
-      // Find field indices for each key.
-      const auto& rowType = planNode->outputType();
-      for (const auto& key : keys) {
-        auto trimmedKey = key;
-        // Trim whitespace
-        trimmedKey.erase(0, trimmedKey.find_first_not_of(" "));
-        trimmedKey.erase(trimmedKey.find_last_not_of(" ") + 1);
-
-        auto fieldIndex = rowType->getChildIdx(trimmedKey);
-        partitionKeyIndices_.push_back(fieldIndex);
-      }
+  const auto* hashSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+      &planNode->partitionFunctionSpec());
+  if (!hashSpec) {
+    return;
+  }
+  // The spec exposes its key channels only through its serialized form. They
+  // index the input, and partitioning runs on the output layout.
+  const auto keyChannels =
+      ISerializable::deserialize<std::vector<column_index_t>>(
+          hashSpec->serialize()["keyChannels"]);
+  const auto& inputType = planNode->inputType();
+  const auto& outputType = planNode->outputType();
+  for (const auto channel : keyChannels) {
+    // A constant key hashes every row alike, so it does not change how rows
+    // split.
+    if (channel != kConstantChannel) {
+      partitionKeyIndices_.push_back(
+          outputType->getChildIdx(inputType->nameOf(channel)));
     }
+  }
+  // With no column key every row belongs to one partition, which the hash
+  // partitioning here does not produce.
+  if (!keyChannels.empty() && partitionKeyIndices_.empty()) {
+    VELOX_NYI(
+        "UCX partitioned output needs a non-constant partition key: {}", spec_);
   }
 }
 

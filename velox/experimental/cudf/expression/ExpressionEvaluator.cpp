@@ -79,6 +79,7 @@
 
 #include <cuda/std/chrono>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -4050,6 +4051,13 @@ bool FunctionExpression::canEvaluate(
   if (expr->isFieldAccessKind() || expr->isDereferenceKind()) {
     return !expr->inputs().empty() && !expr->inputs()[0]->isInputKind() &&
         expr->inputs()[0]->type()->kind() == TypeKind::ROW;
+  }
+
+  // A cast or a registered function would compare or convert these values by
+  // their physical type. Declining every such node, including ones that only
+  // pass the value through, is deliberately conservative.
+  if (hasCustomComparisonOperand(expr)) {
+    return false;
   }
 
   const auto opName = exprRegistryName(expr);

@@ -25,8 +25,11 @@
 #include "velox/experimental/cudf/functions/GpuVariadicView.h"
 
 #include "velox/core/Metaprogramming.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/StringView.h"
+#include "velox/type/Timestamp.h"
 #include "velox/type/TypeKind.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -80,16 +83,18 @@ struct isVariadicArg : std::false_type {};
 template <typename T>
 struct isVariadicArg<Variadic<T>> : std::true_type {};
 
-// True when a kernel reads and writes the type's values in the layout of the
-// cuDF column that holds them. A TIMESTAMP is 16 bytes on the device
-// (GpuTimestamp) but one 64-bit integer in a cuDF column, and nothing converts
-// between the two yet.
+/// Whether a function declared over T may resolve a zone through the device
+/// time zone database. A TIMESTAMP WITH TIME ZONE value carries its zone as an
+/// id, which the shadow tz::locateZone() looks up per row; every other type
+/// reaches a zone only through the pointer initialize() resolved on the host.
 template <typename T>
-struct matchesColumnLayout : std::bool_constant<!std::is_same_v<T, Timestamp>> {
-};
+struct readsTimeZoneDatabase : std::is_same<T, TimestampWithTimezone> {};
 
 template <typename T>
-struct matchesColumnLayout<Variadic<T>> : matchesColumnLayout<T> {};
+struct readsTimeZoneDatabase<Constant<T>> : readsTimeZoneDatabase<T> {};
+
+template <typename T>
+struct readsTimeZoneDatabase<Variadic<T>> : readsTimeZoneDatabase<T> {};
 
 /// How one declared type appears in a signature, like Velox's TypeAnalysis. A
 /// parameterised type such as ShortDecimal<P, S> spells out its parameters and
@@ -188,10 +193,10 @@ inline GpuConstantArgument constantAt(
 /// SimpleFunctionAdapter decodes one row of the constant vector. Holds the
 /// value only for the initialize() call, like Velox's.
 ///
-/// A string arrives as a whole StringView and is copied like any other value.
-/// Building one here would call the StringView constructor, whose check this
-/// unit compiles to the shadow macro: host code here must not call a real
-/// inline function that expands one.
+/// A string or a timestamp arrives whole and is copied like any other value.
+/// Building either here would call its constructor, whose checks this unit
+/// compiles to the shadow macros: host code here must not call a real inline
+/// function that expands one.
 template <typename TIn>
 class ConstantArgument {
  public:
@@ -201,6 +206,13 @@ class ConstantArgument {
     }
     if constexpr (isGpuVariadicView<TIn>::value) {
       // A pack has no single value.
+    } else if constexpr (isGpuCustomTypeView<TIn>::value) {
+      // The physical value, wrapped as the kernel wraps a column element.
+      typename TIn::physical_type value;
+      if (constant.size == sizeof(value)) {
+        std::memcpy(&value, constant.data, sizeof(value));
+        value_.emplace(value);
+      }
     } else if (constant.size == sizeof(TIn)) {
       TIn value;
       std::memcpy(&value, constant.data, sizeof(TIn));
@@ -472,10 +484,16 @@ __device__ inline decltype(auto) slotArg(
     cudf::size_type row) {
   if constexpr (isGpuVariadicView<TIn>::value) {
     return TIn{arguments + i, numArgs - static_cast<int32_t>(i), row};
+  } else if constexpr (std::is_same_v<TIn, Timestamp>) {
+    return argTimestamp(arguments[i], row);
   } else if constexpr (std::is_same_v<TIn, StringView>) {
     // A string slot is a Constant<> that initialize() has already read, and
     // GpuArgView cannot describe a strings column, so nothing is read here.
     return StringView{};
+  } else if constexpr (isGpuCustomTypeView<TIn>::value) {
+    // Wrapped on the way out of the column, so the view need not share the
+    // element's layout.
+    return TIn{argValue<typename TIn::physical_type>(arguments[i], row)};
   } else {
     return argValue<TIn>(arguments[i], row);
   }
@@ -489,11 +507,17 @@ __device__ inline auto slotNullableArg(
     int32_t numArgs,
     std::size_t i,
     cudf::size_type row) {
-  // A null pointer stands for a null input here, and an empty string view has
-  // no storage in the column to point at.
+  // A null pointer stands for a null input here, and a converted timestamp or
+  // a wrapped custom-type value has no storage in the column to point at.
+  static_assert(
+      !std::is_same_v<TIn, Timestamp>,
+      "Timestamp arguments to callNullable() are not supported yet");
   static_assert(
       !std::is_same_v<TIn, StringView>,
       "String arguments to callNullable() are not supported yet");
+  static_assert(
+      !isGpuCustomTypeView<TIn>::value,
+      "Custom type arguments to callNullable() are not supported yet");
   if constexpr (isGpuVariadicView<TIn>::value) {
     return TIn{arguments + i, numArgs - static_cast<int32_t>(i), row};
   } else {
@@ -502,15 +526,23 @@ __device__ inline auto slotNullableArg(
   }
 }
 
+/// The element type of the output column for a function result type: cuDF
+/// holds a timestamp as one integer in the column's unit.
+template <typename TOut>
+using stored_t =
+    std::conditional_t<std::is_same_v<TOut, Timestamp>, int64_t, TOut>;
+
 /// Evaluates one row. The row is null until the body returns a value, since a
 /// failed check in the body ends the thread without coming back here.
 /// `initializeError` is the class of the check the instance's initialize()
-/// failed, or kNone.
+/// failed, or kNone. `outputTicksPerSecond` is read only for a timestamp
+/// result.
 template <typename Holder, typename TOut, typename... TIn, std::size_t... I>
 __device__ void evaluateRow(
     typename Holder::udf_struct_t fn,
     GpuErrorKind initializeError,
-    TOut* out,
+    stored_t<TOut>* out,
+    int64_t outputTicksPerSecond,
     bool* valid,
     const GpuArgView* arguments,
     int32_t numArgs,
@@ -542,7 +574,18 @@ __device__ void evaluateRow(
   }
 
   if (ok) {
-    out[row] = result;
+    stored_t<TOut> stored{};
+    if constexpr (std::is_same_v<TOut, Timestamp>) {
+      // An instant the column's unit cannot hold is declined, so the CPU
+      // answers for the row as for any value a kernel cannot represent. A
+      // runtime error, so that no TRY turns a value the CPU has into a null.
+      if (!timestampTicks(result, outputTicksPerSecond, stored)) {
+        gpuDeclineRowAndStop(GpuErrorKind::kRuntimeError);
+      }
+    } else {
+      stored = result;
+    }
+    out[row] = stored;
   }
   valid[row] = ok;
 }
@@ -551,7 +594,8 @@ template <typename Holder, typename TOut, typename... TIn>
 __global__ void simpleFunctionKernel(
     typename Holder::udf_struct_t fn,
     GpuErrorKind initializeError,
-    TOut* out,
+    stored_t<TOut>* out,
+    int64_t outputTicksPerSecond,
     bool* valid,
     uint8_t* declinedRows,
     const GpuArgView* arguments,
@@ -573,6 +617,7 @@ __global__ void simpleFunctionKernel(
       fn,
       initializeError,
       out,
+      outputTicksPerSecond,
       valid,
       arguments,
       numArgs,
@@ -596,10 +641,10 @@ struct GpuSimpleFunctionAdapter {
       uint8_t* declinedRows,
       cuda::stream_ref stream,
       cudf::memory_resources resources) {
-    // The kernel writes TOut into a column of outputType, so a mismatch would
-    // write out of bounds.
+    // The kernel writes the stored form of TOut into a column of outputType,
+    // so a mismatch would write out of bounds.
     CUDF_EXPECTS(
-        cudf::size_of(outputType) == sizeof(TOut),
+        cudf::size_of(outputType) == sizeof(detail::stored_t<TOut>),
         "Output column element size must match the function's result type");
 
     // Retypes the instance in the only translation unit that can name its
@@ -627,6 +672,14 @@ struct GpuSimpleFunctionAdapter {
     rmm::device_uvector<bool> valid(
         numRows, stream, resources.get_temporary_mr());
 
+    // The device the stream belongs to has to hold this unit's view of the
+    // time zone database before a kernel resolves a zone from it.
+    if constexpr (
+        detail::readsTimeZoneDatabase<TReturn>::value ||
+        (detail::readsTimeZoneDatabase<TArgs>::value || ...)) {
+      tz::gpu_shadow_detail::uploadDeviceTimeZoneDatabase(stream.get());
+    }
+
     detail::simpleFunctionKernel<
         Holder,
         TOut,
@@ -634,7 +687,8 @@ struct GpuSimpleFunctionAdapter {
         <<<detail::gridSize(numRows), detail::kBlockSize, 0, stream.get()>>>(
             fn,
             static_cast<GpuErrorKind>(instance.initializeError),
-            out->mutable_view().template data<TOut>(),
+            out->mutable_view().template data<detail::stored_t<TOut>>(),
+            ticksPerSecond(outputType),
             valid.data(),
             declinedRows,
             deviceArguments.data(),
@@ -687,13 +741,6 @@ bool registerGpuFunction(
 
   auto signature = Holder::signature();
   signature.variableConstraints = std::move(constraints);
-
-  static_assert(
-      detail::matchesColumnLayout<TReturn>::value &&
-          (detail::matchesColumnLayout<TArgs>::value && ...),
-      "TIMESTAMP arguments and results are not supported yet: a kernel sees a "
-      "16-byte GpuTimestamp, while a cuDF timestamp column holds one 64-bit "
-      "integer per row.");
 
   return registerGpuKernel(
       aliases,

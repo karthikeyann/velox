@@ -24,6 +24,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/functions/prestosql/window/WindowFunctionsRegistration.h"
 
 #include <limits>
@@ -768,6 +769,34 @@ TEST_F(TopNRowNumberTest, emptyInput) {
       ASSERT_TRUE(wasCudfTopNRowNumberUsed(task));
       ASSERT_FALSE(wasCpuTopNRowNumberUsed(task));
     }
+  }
+}
+
+// cuDF would order and partition TIMESTAMP WITH TIME ZONE keys by their packed
+// bits, which hold the zone, so either key keeps the operator on the CPU.
+TEST_F(TopNRowNumberTest, customComparisonKeys) {
+  auto data = makeRowVector(
+      {"g", "id", "k"},
+      {makeFlatVector<int64_t>({1, 1}),
+       makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int64_t>(
+           {pack(1'000, 0), pack(1'000, 1'825)}, TIMESTAMP_WITH_TIME_ZONE())});
+  // The error names a partition key as a column and a sorting key as a field
+  // of the input row.
+  for (const auto& [partitionKey, sortingKey, keyName] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"k", "id", "\"k\""}, {"g", "k", "ROW[\"k\"]"}}) {
+    SCOPED_TRACE(fmt::format("{} / {}", partitionKey, sortingKey));
+    auto plan = PlanBuilder()
+                    .values({data})
+                    .topNRowNumber({partitionKey}, {sortingKey}, 1, true)
+                    .planNode();
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan).copyResults(pool()),
+        fmt::format(
+            "Replacement with cuDF operator failed: keys need custom "
+            "comparison: {} of type TIMESTAMP WITH TIME ZONE",
+            keyName));
   }
 }
 
