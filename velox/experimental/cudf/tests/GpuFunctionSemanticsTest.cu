@@ -21,21 +21,38 @@
 #include "velox/experimental/cudf/functions/GpuLogicalFunctions.cuh"
 #include "velox/experimental/cudf/functions/GpuSimpleFunctionAdapter.cuh"
 #include "velox/experimental/cudf/tests/MapOnDevice.h"
+#include "velox/experimental/cudf/tests/RealCheckMacros.h"
 #include "velox/experimental/cudf/tests/StreamDelay.h"
 
+// For FOLLY_ALWAYS_INLINE, which the checked-arithmetic structs carry.
+#include "folly/CPortability.h"
+// Bitwise.h calls bits::countBits without including BitUtil.h.
+#include "velox/common/base/BitUtil.h"
+#include "velox/common/base/CheckedArithmetic.h"
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Macros.h"
+#include "velox/functions/lib/CheckedArithmetic.h"
 #include "velox/functions/prestosql/Arithmetic.h"
+#include "velox/functions/prestosql/Bitwise.h"
 
 #include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/unary.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <exception>
+#include <iterator>
 #include <limits>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
@@ -242,6 +259,7 @@ TEST(GpuFunctionSemanticsTest, launchReadsArgumentsBeforeReturning) {
       arguments,
       static_cast<cudf::size_type>(values.size()),
       cudf::data_type{cudf::type_id::FLOAT64},
+      /*declinedRows=*/nullptr,
       stream,
       mr);
   // The caller may reuse its descriptors as soon as launch() returns.
@@ -275,6 +293,7 @@ TEST(GpuFunctionSemanticsTest, launchRejectsAnOutputColumnOfAnotherSize) {
             arguments,
             static_cast<cudf::size_type>(values.size()),
             cudf::data_type{cudf::type_id::INT32},
+            /*declinedRows=*/nullptr,
             stream,
             mr);
       },
@@ -322,6 +341,347 @@ TEST(GpuFunctionSemanticsTest, detectsInitialize) {
           hasInitialize);
   static_assert(
       !GpuUDFHolder<WithoutInitialize, double, double>::hasInitialize);
+}
+
+// ---------------------------------------------------------------------------
+// A check that fails
+// ---------------------------------------------------------------------------
+
+// An INT64 result read back to the host, with the class each row was declined
+// with when the launch collected.
+struct Int64Result {
+  std::vector<int64_t> values;
+  std::vector<uint8_t> isNull;
+  std::vector<uint8_t> declined;
+};
+
+// Launches Adapter over INT64 columns without nulls and reads the result back.
+// `collect` passes a zeroed per-row buffer for declined rows, as an operator
+// does.
+template <typename Adapter>
+Int64Result launchOverInt64Columns(
+    const std::vector<std::vector<int64_t>>& columns,
+    bool collect) {
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  const auto numRows = columns.front().size();
+
+  std::vector<rmm::device_uvector<int64_t>> deviceColumns;
+  std::vector<GpuArgView> arguments;
+  for (const auto& column : columns) {
+    deviceColumns.push_back(
+        cudf::detail::make_device_uvector(column, stream, mr));
+    arguments.push_back(
+        GpuArgView{
+            deviceColumns.back().data(), nullptr, 0, /*isConstant=*/false});
+  }
+  rmm::device_uvector<uint8_t> declined(collect ? numRows : 0, stream, mr);
+  EXPECT_EQ(
+      cudaMemsetAsync(declined.data(), 0, declined.size(), stream.value()),
+      cudaSuccess);
+
+  const auto result = Adapter::launch(
+      arguments,
+      static_cast<cudf::size_type>(numRows),
+      cudf::data_type{cudf::type_id::INT64},
+      collect ? declined.data() : nullptr,
+      stream,
+      mr);
+  const auto isNull = cudf::is_null(result->view(), stream, mr);
+
+  Int64Result got;
+  got.values = cudf::detail::make_std_vector(
+      cudf::device_span<const int64_t>{
+          result->view().template data<int64_t>(), numRows},
+      stream);
+  got.isNull = cudf::detail::make_std_vector(
+      cudf::device_span<const uint8_t>{isNull->view().data<uint8_t>(), numRows},
+      stream);
+  got.declined = cudf::detail::make_std_vector(
+      cudf::device_span<const uint8_t>{declined.data(), declined.size()},
+      stream);
+  return got;
+}
+
+// An overflow inside checkedPlus reaches VELOX_ARITHMETIC_ERROR, a user error
+// on the CPU, so a TRY may swallow it. On the device it declines the row as a
+// user error and leaves it null; a clean row is not declined by its
+// neighbour's failure.
+TEST(GpuFunctionSemanticsTest, aFailedCheckIsRecordedPerRow) {
+  using Holder = GpuUDFHolder<
+      functions::CheckedPlusFunction<GpuExec>,
+      int64_t,
+      int64_t,
+      int64_t>;
+  using Adapter = GpuSimpleFunctionAdapter<Holder, int64_t, int64_t, int64_t>;
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  const std::vector<int64_t> left{1, kMax, 3, kMin, kMax, -1};
+  const std::vector<int64_t> right{2, 1, 4, -1, 0, -1};
+
+  const auto got =
+      launchOverInt64Columns<Adapter>({left, right}, /*collect=*/true);
+
+  for (size_t i = 0; i < left.size(); ++i) {
+    SCOPED_TRACE(fmt::format("row {}: {} + {}", i, left[i], right[i]));
+    // The host's overflow test decides which rows must be declined.
+    int64_t sum{};
+    if (__builtin_add_overflow(left[i], right[i], &sum)) {
+      EXPECT_EQ(
+          got.declined[i], static_cast<uint8_t>(GpuErrorKind::kUserError));
+      EXPECT_TRUE(got.isNull[i]);
+    } else {
+      EXPECT_EQ(got.declined[i], static_cast<uint8_t>(GpuErrorKind::kNone));
+      EXPECT_FALSE(got.isNull[i]);
+      EXPECT_EQ(got.values[i], sum);
+    }
+  }
+}
+
+// Seconds per unit, for unit 0 (a second) or 1 (a minute). Each failure ends a
+// value-returning path, as in Velox's date and time helpers, which nvcc
+// rejects under --diag-error=940 unless the failure does not return.
+VELOX_GPU_COMPATIBLE int64_t secondsPerUnit(int64_t unit) {
+  switch (unit) {
+    case 0:
+      return 1;
+    case 1:
+      return 60;
+    case -1:
+      VELOX_UNREACHABLE();
+    default:
+      VELOX_USER_FAIL("Unsupported unit: {}", unit);
+  }
+}
+
+struct SecondsPerUnitFunction {
+  VELOX_GPU_COMPATIBLE void call(int64_t& result, int64_t unit) {
+    result = secondsPerUnit(unit);
+  }
+};
+
+// An unconditional failure ends only its own thread: its row is declined with
+// the failure's class and is null, the rows around it in every block keep
+// their values, and later launches run normally.
+TEST(GpuFunctionSemanticsTest, unconditionalFailureEndsOnlyItsRow) {
+  using Holder = GpuUDFHolder<SecondsPerUnitFunction, int64_t, int64_t>;
+  using Adapter = GpuSimpleFunctionAdapter<Holder, int64_t, int64_t>;
+  constexpr auto kNone = static_cast<uint8_t>(GpuErrorKind::kNone);
+  constexpr auto kUserError = static_cast<uint8_t>(GpuErrorKind::kUserError);
+  constexpr auto kRuntimeError =
+      static_cast<uint8_t>(GpuErrorKind::kRuntimeError);
+
+  {
+    // Spans several blocks, so each block records into its own rows.
+    const std::vector<int64_t> cycle{0, 1, 7, -1};
+    const std::vector<uint8_t> declinedCycle{
+        kNone, kNone, kUserError, kRuntimeError};
+    std::vector<int64_t> units;
+    std::vector<uint8_t> expectedDeclined;
+    for (int32_t i = 0; i < 1'000; ++i) {
+      units.push_back(cycle[i % cycle.size()]);
+      expectedDeclined.push_back(declinedCycle[i % cycle.size()]);
+    }
+
+    const auto got = launchOverInt64Columns<Adapter>({units}, /*collect=*/true);
+
+    EXPECT_EQ(got.declined, expectedDeclined);
+    for (size_t i = 0; i < units.size(); ++i) {
+      SCOPED_TRACE(fmt::format("row {}: unit {}", i, units[i]));
+      EXPECT_EQ(got.isNull[i], expectedDeclined[i] != kNone);
+      if (expectedDeclined[i] == kNone) {
+        EXPECT_EQ(got.values[i], units[i] == 0 ? 1 : 60);
+      }
+    }
+  }
+
+  {
+    // Without a collector nothing raises the error, and the row is still null,
+    // since the body produced no value for it.
+    const auto got =
+        launchOverInt64Columns<Adapter>({{7, 0}}, /*collect=*/false);
+    EXPECT_THAT(got.isNull, testing::ElementsAre(1, 0));
+    EXPECT_EQ(got.values[1], 1);
+  }
+
+  {
+    const auto got =
+        launchOverInt64Columns<Adapter>({{1, 0}}, /*collect=*/true);
+    EXPECT_THAT(got.values, testing::ElementsAre(60, 1));
+    EXPECT_THAT(got.isNull, testing::ElementsAre(0, 0));
+    EXPECT_THAT(got.declined, testing::ElementsAre(kNone, kNone));
+  }
+}
+
+// Raises 'macro' from this shadow-compiled unit: on the host it throws, and on
+// the device it declines the thread's row. Keep each use in step with
+// test::raiseInRealUnit(), which compiles the same uses against the real
+// macros.
+__host__ __device__ void raiseInShadowUnit(test::CheckMacro macro) {
+  using test::CheckMacro;
+  const int64_t value{7};
+  switch (macro) {
+    case CheckMacro::kCheck:
+      VELOX_CHECK(value < 0, "Value must be negative: {}", value);
+      return;
+    case CheckMacro::kCheckEq:
+      VELOX_CHECK_EQ(value, 0, "Value must be zero");
+      return;
+    case CheckMacro::kCheckUnsupportedInputUncatchable:
+      VELOX_CHECK_UNSUPPORTED_INPUT_UNCATCHABLE(
+          value < 0, "Value must be negative: {}", value);
+      return;
+    case CheckMacro::kFail:
+      VELOX_FAIL("Failed at {}", value);
+      return;
+    case CheckMacro::kFailUnsupportedInputUncatchable:
+      VELOX_FAIL_UNSUPPORTED_INPUT_UNCATCHABLE("Unsupported input {}", value);
+      return;
+    case CheckMacro::kNyi:
+      VELOX_NYI("Not implemented for {}", value);
+      return;
+    case CheckMacro::kNyiCheck:
+      VELOX_NYI_CHECK(value < 0, "Not implemented for {}", value);
+      return;
+    case CheckMacro::kUnsupported:
+      VELOX_UNSUPPORTED("Unsupported value {}", value);
+      return;
+    case CheckMacro::kFileNotFoundError:
+      VELOX_FILE_NOT_FOUND_ERROR("No file for {}", value);
+      return;
+    case CheckMacro::kTraceLimitExceeded:
+      VELOX_TRACE_LIMIT_EXCEEDED("Trace limit hit at {}", value);
+      return;
+    case CheckMacro::kUnreachable:
+      VELOX_UNREACHABLE("Reached {}", value);
+      return;
+    case CheckMacro::kUserCheck:
+      VELOX_USER_CHECK(value < 0, "Value must be negative: {}", value);
+      return;
+    case CheckMacro::kUserCheckEq:
+      VELOX_USER_CHECK_EQ(value, 0, "Value must be zero");
+      return;
+    case CheckMacro::kUserFail:
+      VELOX_USER_FAIL("Invalid value {}", value);
+      return;
+    case CheckMacro::kArithmeticError:
+      VELOX_ARITHMETIC_ERROR("Overflow at {}", value);
+      return;
+    case CheckMacro::kSchemaMismatchError:
+      VELOX_SCHEMA_MISMATCH_ERROR("Schema mismatch at {}", value);
+      return;
+  }
+}
+
+// On the host, each shadow macro throws the error its real counterpart throws:
+// the same exception type, error source, error code and retriability. A caller
+// decides by those whether a TRY may null the row, what a client is told, and
+// whether to retry, so a check that fails in initialize() must raise the error
+// the CPU raises.
+TEST(GpuFunctionSemanticsTest, hostChecksRaiseTheRealError) {
+  for (const auto macro : test::kAllCheckMacros) {
+    SCOPED_TRACE(test::checkMacroName(macro));
+    const auto real =
+        test::veloxErrorOf([macro] { test::raiseInRealUnit(macro); });
+    const auto shadow =
+        test::veloxErrorOf([macro] { raiseInShadowUnit(macro); });
+    ASSERT_TRUE(real.has_value());
+    ASSERT_TRUE(shadow.has_value());
+    EXPECT_EQ(*shadow, *real);
+  }
+}
+
+// Runs raiseInShadowUnit() on the device, one thread per macro, and records the
+// class each declines its row with.
+__global__ void
+declineEachMacro(const test::CheckMacro* macros, uint8_t* declined, int count) {
+  gpuEnterBlock(declined);
+  if (threadIdx.x < count) {
+    declined[threadIdx.x] = static_cast<uint8_t>(GpuErrorKind::kNone);
+    raiseInShadowUnit(macros[threadIdx.x]);
+  }
+}
+
+// On the device, each macro declines its row with the class of the error its
+// real counterpart throws, so a TRY turns into nulls the rows it would on the
+// CPU and no others.
+TEST(GpuFunctionSemanticsTest, deviceChecksDeclineWithTheRealClass) {
+  const std::vector<test::CheckMacro> macros(
+      std::begin(test::kAllCheckMacros), std::end(test::kAllCheckMacros));
+  const auto declined = mapOnDevice<test::CheckMacro, uint8_t>(
+      macros, [](const test::CheckMacro* in, uint8_t* out, int count) {
+        declineEachMacro<<<1, count>>>(in, out, count);
+      });
+  for (size_t i = 0; i < macros.size(); ++i) {
+    SCOPED_TRACE(test::checkMacroName(macros[i]));
+    const auto real =
+        test::veloxErrorOf([&] { test::raiseInRealUnit(macros[i]); });
+    ASSERT_TRUE(real.has_value());
+    const auto expected = real->exceptionType == "VeloxUserError"
+        ? GpuErrorKind::kUserError
+        : GpuErrorKind::kRuntimeError;
+    EXPECT_EQ(declined[i], static_cast<uint8_t>(expected));
+  }
+}
+
+// bit_count checks its width before counting that many bits of the one word
+// that holds the number. A width outside 2..64 declines the row as a user
+// error, as the CPU raises one, and leaves it null with or without a
+// collector: nothing is counted past the failed check.
+TEST(GpuFunctionSemanticsTest, bitCountStopsAtAFailedWidthCheck) {
+  using Holder = GpuUDFHolder<
+      functions::BitCountFunction<GpuExec>,
+      int64_t,
+      int64_t,
+      int64_t>;
+  using Adapter = GpuSimpleFunctionAdapter<Holder, int64_t, int64_t, int64_t>;
+  constexpr auto kNone = static_cast<uint8_t>(GpuErrorKind::kNone);
+  constexpr auto kUserError = static_cast<uint8_t>(GpuErrorKind::kUserError);
+  const std::vector<int64_t> numbers{9, 9, 9, -1, 9, 9};
+  const std::vector<int64_t> widths{8, 100, 64, 64, 1, 65};
+  const std::vector<uint8_t> expectedDeclined{
+      kNone, kUserError, kNone, kNone, kUserError, kUserError};
+  const std::vector<int64_t> expectedCounts{2, 0, 2, 64, 0, 0};
+
+  for (const bool collect : {true, false}) {
+    SCOPED_TRACE(collect ? "collecting" : "not collecting");
+    const auto got =
+        launchOverInt64Columns<Adapter>({numbers, widths}, collect);
+    if (collect) {
+      EXPECT_EQ(got.declined, expectedDeclined);
+    }
+    for (size_t i = 0; i < numbers.size(); ++i) {
+      SCOPED_TRACE(fmt::format("bit_count({}, {})", numbers[i], widths[i]));
+      EXPECT_EQ(got.isNull[i], expectedDeclined[i] != kNone);
+      if (expectedDeclined[i] == kNone) {
+        EXPECT_EQ(got.values[i], expectedCounts[i]);
+      }
+    }
+  }
+}
+
+// The same check failing on the host, where initialize() runs real function
+// bodies, throws the Velox error with its message instead of recording a row.
+TEST(GpuFunctionSemanticsTest, aFailedCheckThrowsOnTheHost) {
+  int64_t value{-1};
+  try {
+    facebook::velox::functions::CheckedPlusFunction<GpuExec>{}.call(
+        value, std::numeric_limits<int64_t>::max(), int64_t{1});
+    FAIL() << "the overflow did not throw";
+  } catch (const std::exception& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("integer overflow"), std::string::npos)
+        << error.what();
+  }
+}
+
+// The checked arithmetic a shadow-compiled unit runs on the host is its own
+// definition. Under the real name, the linker would keep one copy for both
+// kinds of unit wherever a call is not inlined, and real Velox code could run
+// the copy whose checks are the shadow macros.
+TEST(GpuFunctionSemanticsTest, hostCheckedArithmeticIsNotTheRealDefinition) {
+  const test::CheckedPlusPointer shadow = &checkedPlus<int64_t>;
+  EXPECT_NE(shadow, test::realCheckedPlus());
 }
 
 } // namespace

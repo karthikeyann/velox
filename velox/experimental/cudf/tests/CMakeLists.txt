@@ -102,6 +102,27 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
 )
 
+# bits::countBits and bits::forEachWord on the device. gpu_shadows/ must precede
+# the Velox root, and --diag-error=20011 fails the build on host-only calls from
+# device code.
+velox_add_cudf_test(
+  NAME velox_cudf_bit_util_device_test
+  SOURCES BitUtilDeviceTest.cu
+  LIBS cudf::cudf Folly::folly
+)
+set_target_properties(velox_cudf_bit_util_device_test PROPERTIES CUDA_STANDARD 20)
+target_include_directories(
+  velox_cudf_bit_util_device_test
+  BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+)
+target_compile_options(
+  velox_cudf_bit_util_device_test
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
+)
+
 velox_add_cudf_test(
   NAME velox_cudf_config_test
   SOURCES Main.cpp ConfigTest.cpp
@@ -144,7 +165,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_decimal_arithmetic_device_test
   SOURCES DecimalArithmeticDeviceTest.cu
-  LIBS cudf::cudf Folly::folly
+  LIBS cudf::cudf Folly::folly velox_cudf_gpu_sfi_host
 )
 velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
 
@@ -179,8 +200,8 @@ velox_add_cudf_test(
 # registrations, so it instantiates the same functions.
 velox_add_cudf_test(
   NAME velox_cudf_gpu_function_semantics_test
-  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
-  LIBS cudf::cudf fmt::fmt
+  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu RealCheckMacros.cpp
+  LIBS velox_cudf_gpu_sfi_host velox_exception cudf::cudf fmt::fmt
 )
 set_target_properties(
   velox_cudf_gpu_function_semantics_test
